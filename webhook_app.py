@@ -350,7 +350,8 @@ def _telegram_post(token: str, method: str, payload: dict[str, object] | None = 
 
     if not response.ok or not isinstance(result, dict) or not result.get("ok"):
         raise TelegramDeliveryError(
-            f"Telegram {method} failed with HTTP {response.status_code}."
+            f"Telegram {method} failed with HTTP {response.status_code}.",
+            status_code=response.status_code,
         )
     return result
 
@@ -1295,7 +1296,7 @@ def telegram_webhook(
     except HTTPException:
         raise
     except TelegramDeliveryError as exc:
-        logger.warning("Telegram delivery failed while processing webhook: %s", type(exc).__name__)
+        logger.warning("Telegram delivery failed while processing webhook: status=%s", exc.status_code)
         raise HTTPException(status_code=503, detail="Telegram delivery temporarily failed") from exc
     except Exception:
         logger.exception("Webhook processing failed")

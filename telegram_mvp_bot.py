@@ -74,6 +74,10 @@ _TELEGRAM_PATH_TOKEN_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
 class TelegramDeliveryError(RuntimeError):
     """Raised when Telegram did not accept a message payload."""
 
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 def _redact_telegram_error(value: object) -> str:
     text = _TELEGRAM_URL_TOKEN_RE.sub(r"\1[redacted]", str(value))
@@ -115,7 +119,8 @@ def _send_message_payload(token: str, payload: dict) -> dict:
             )
             if not resp.ok:
                 raise TelegramDeliveryError(
-                    f"Telegram sendMessage returned HTTP {resp.status_code}."
+                    f"Telegram sendMessage returned HTTP {resp.status_code}.",
+                    status_code=resp.status_code,
                 )
             try:
                 result = resp.json()

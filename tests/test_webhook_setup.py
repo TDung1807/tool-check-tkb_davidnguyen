@@ -2,9 +2,25 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import webhook_app
+from fastapi import HTTPException
 
 
 class WebhookSetupTests(unittest.TestCase):
+    def test_delivery_failure_logs_status_without_secrets(self):
+        update = {"message": {"chat": {"id": 123, "type": "private"}, "from": {"id": 123}, "text": "/start"}}
+        response = MagicMock(ok=False, status_code=400)
+        with (
+            patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "secret-token", "TELEGRAM_WEBHOOK_SECRET": "test-secret"}),
+            patch("webhook_app.db.get_user", return_value=None),
+            patch("requests.post", return_value=response),
+            self.assertLogs("webhook_app", level="WARNING") as logs,
+            self.assertRaises(HTTPException) as error,
+        ):
+            webhook_app.telegram_webhook(update, "test-secret")
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertIn("status=400", " ".join(logs.output))
+        self.assertNotIn("secret-token", " ".join(logs.output))
+
     def test_tdtu_setup_constructs_client_with_credentials(self) -> None:
         client = MagicMock()
         client.__enter__.return_value = client
