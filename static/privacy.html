@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chính sách quyền riêng tư | TDTU Calendar Bot</title>
+  <style>
+    body { font: 17px/1.6 system-ui, sans-serif; max-width: 48rem; margin: 3rem auto; padding: 0 1.25rem; color: #1c2934; }
+    a { color: #075cb0; } h1, h2 { line-height: 1.2; } li { margin: .4rem 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <p><a href="/">TDTU Calendar Bot</a></p>
+    <h1>Chính sách quyền riêng tư</h1>
+    <p>Trang này giải thích dữ liệu TDTU Calendar Bot xử lý khi bạn dùng bot Telegram, kết nối tài khoản TDTU và Google Calendar.</p>
+
+    <h2>Dữ liệu ứng dụng xử lý</h2>
+    <ul>
+      <li>Mã Telegram và tên người dùng Telegram nếu có, mã sinh viên và mật khẩu cổng TDTU bạn cung cấp.</li>
+      <li>Thời khóa biểu, lịch thi và hạn nộp bài lấy từ các dịch vụ TDTU để hiển thị, đối chiếu thay đổi và đồng bộ lịch.</li>
+      <li>Quyền truy cập Google Calendar, mã làm mới quyền truy cập và mã lịch Google. Ứng dụng yêu cầu quyền đọc và quản lý lịch và sự kiện trong Google Calendar. Ứng dụng tìm hoặc tạo lịch “TDTU Bot” và dùng lịch đó để đồng bộ thời khóa biểu, lịch thi, hạn nộp bài và các sự kiện bạn yêu cầu tạo.</li>
+      <li>Nội dung bạn gửi cho bot để tạo sự kiện, dữ liệu lịch đã đồng bộ và nhật ký đồng bộ.</li>
+    </ul>
+
+    <h2>Lưu trữ và dịch vụ liên quan</h2>
+    <p>Ứng dụng sử dụng Render để chạy và Supabase để lưu thông tin kết nối, bản lưu dữ liệu lịch và nhật ký đồng bộ. Mật khẩu TDTU và mã làm mới Google được mã hóa trước khi lưu. Bot trao đổi tin nhắn qua Telegram, truy cập các dịch vụ TDTU để lấy lịch và dùng Google Calendar để đọc hoặc cập nhật lịch.</p>
+    <p>Khi tính năng Smart Paste được bật và bạn gửi nội dung để trích xuất sự kiện, nội dung đó có thể được gửi đến Google Gemini để xử lý.</p>
+
+    <h2>Ngắt kết nối và quản lý dữ liệu</h2>
+    <p>Trong Telegram, chọn Cài đặt rồi “Đăng xuất tất cả” để vô hiệu hóa kết nối và xóa mật khẩu TDTU cùng mã làm mới Google khỏi bản ghi người dùng của bot. Mã sinh viên, bản lưu lịch và nhật ký có thể vẫn còn. Thao tác này không tự xóa các sự kiện hoặc lịch đã tạo trên Google Calendar.</p>
+    <p>Bạn có thể thu hồi quyền truy cập Google tại <a href="https://myaccount.google.com/permissions">trang quản lý quyền của Tài khoản Google</a> và quản lý hoặc xóa các sự kiện trong Google Calendar.</p>
+
+    <h2>Google Calendar data</h2>
+    <p>TDTU Calendar Bot requests access to Google Calendar to find or create the “TDTU Bot” calendar and to manage schedule events. You can disconnect in the Telegram bot and revoke access in your Google Account. Disconnecting does not delete events already created in Google Calendar.</p>
+  </main>
+</body>
+</html>

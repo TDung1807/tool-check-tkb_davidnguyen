@@ -446,6 +446,18 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+@app.get("/", include_in_schema=False)
+def public_home():
+    """Public information for users connecting Google Calendar."""
+    return FileResponse("static/home.html")
+
+
+@app.get("/privacy", include_in_schema=False)
+def public_privacy():
+    """Explain the data used by the bot and its integrations."""
+    return FileResponse("static/privacy.html")
+
+
 @app.get(HEALTH_PATH)
 def health() -> dict[str, str]:
     return {"status": "ok"}
