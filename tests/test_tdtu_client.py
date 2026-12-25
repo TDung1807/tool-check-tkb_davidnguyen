@@ -28,6 +28,7 @@ class TestTDTUClient(unittest.TestCase):
         r1 = MagicMock()
         r1.status_code = 200
         r1.url = "https://old-stdportal.tdtu.edu.vn/Login/"
+        r1.text = '<input value="csrf&amp;token" type="hidden" name="__RequestVerificationToken">'
         
         r2 = MagicMock()
         r2.status_code = 200
@@ -52,6 +53,19 @@ class TestTDTUClient(unittest.TestCase):
         self.assertEqual(client.request_id, "MOCK_REQ")
         post_kwargs = mock_sess.post.call_args[1]
         self.assertFalse(post_kwargs.get("allow_redirects", True))
+        self.assertEqual(post_kwargs["data"]["__RequestVerificationToken"], "csrf&token")
+
+    def test_missing_verification_token_stops_login(self) -> None:
+        session = MagicMock()
+        response = MagicMock()
+        response.status_code = 200
+        response.text = '<html><form><input name="user"></form></html>'
+        session.request.return_value = response
+
+        client = TDTUClient("TEST_STUDENT_001", "TEST_PASSWORD", session=session)
+        with self.assertRaisesRegex(TDTUAuthenticationError, "missing the request verification token"):
+            client.login()
+        session.post.assert_not_called()
 
     @patch("requests.Session")
     def test_login_failed_code(self, mock_session_cls: MagicMock) -> None:
@@ -60,6 +74,7 @@ class TestTDTUClient(unittest.TestCase):
         r1 = MagicMock()
         r1.status_code = 200
         r1.url = "https://old-stdportal.tdtu.edu.vn/Login/"
+        r1.text = '<input name="__RequestVerificationToken" value="token">'
         
         r2 = MagicMock()
         r2.status_code = 200
@@ -80,6 +95,7 @@ class TestTDTUClient(unittest.TestCase):
         r1 = MagicMock()
         r1.status_code = 200
         r1.url = "https://old-stdportal.tdtu.edu.vn/Login/"
+        r1.text = '<input name="__RequestVerificationToken" value="token">'
         
         r2 = MagicMock()
         r2.status_code = 200

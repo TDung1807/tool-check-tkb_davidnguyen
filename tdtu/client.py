@@ -5,6 +5,7 @@ Handles login lifecycle, cookie management, URL sanitization, and navigation.
 
 import logging
 import re
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -27,6 +28,19 @@ ALLOWED_HOSTS = {
     "stdportal.tdtu.edu.vn",
     "stdportal.tdt.edu.vn",
 }
+
+
+class _VerificationTokenParser(HTMLParser):
+    """Read the request verification token embedded in the login form."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.token: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag.lower() == "input" and attributes.get("name") == "__RequestVerificationToken":
+            self.token = attributes.get("value")
 
 
 def sanitize_url(url: Any) -> str:
@@ -180,6 +194,11 @@ class TDTUClient:
             r1 = safe_request(self.session, "GET", PORTAL_LOGIN_URL, timeout=self.timeout)
             r1.raise_for_status()
 
+            parser = _VerificationTokenParser()
+            parser.feed(r1.text)
+            if not parser.token:
+                raise TDTUAuthenticationError("Login page is missing the request verification token")
+
             logger.info(
                 "[tdtu.auth.diag] Step 1 GET /Login/: status=%d, content_type=%s, cookies=%s, headers=%s",
                 r1.status_code,
@@ -190,6 +209,7 @@ class TDTUClient:
 
             # 2. Submit credentials to SignIn API endpoint with full browser AJAX headers
             payload = {
+                "__RequestVerificationToken": parser.token,
                 "user": self.student_id,
                 "pass": self.password,
             }
