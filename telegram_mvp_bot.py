@@ -4,11 +4,7 @@ telegram_mvp_bot.py - MVP Telegram listener for creating appointments.
 Appointments are created through the /add form flow when using long polling.
 The production webhook additionally supports Smart Paste with confirmation.
 
-Time parsing rules (MVP):
-    - YYYY-MM-DD HHhMM
-    - DD/MM/YYYY HHhMM
-    - DD/MM HHhMM      (uses current year)
-    - HHhMM            (uses today)
+The /add form accepts YYYY-MM-DD or DD/MM dates and HHhMM times.
 
 The script uses Telegram getUpdates long polling. The production webhook adds
 strict private-chat ownership and Smart Paste confirmation.
@@ -33,8 +29,7 @@ from calendar_sync import (
     insert_calendar_event,
 )
 from gemini_parser import generate_conversational_reply_with_gemini
-from smart_paste import normalize_smart_paste_event
-from time_utils import local_now, local_today, period_shift, period_time_range
+from time_utils import local_today, period_shift, period_time_range
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -57,10 +52,15 @@ HELP_TEXT = (
 ADD_ONLY_GUIDANCE_TEXT = "De them lich, ban dung /add. Bot se hoi lan luot tung muc de ban nhap nhanh hon nhe."
 
 CONFIRM_PREFIX = "Xong roi ne, minh da ghi lich cho ban:"
-CREATE_ERROR_PREFIX = "Minh chua tao duoc lich hen luc nay"
 ADD_FORM_DONE_CALLBACK = "addform:done"
 ADD_FORM_CANCEL_CALLBACK = "addform:cancel"
 ADD_FORM_SKIP_WHERE_CALLBACK = "addform:skip_where"
+ADD_FORM_EDIT_DATE_CALLBACK = "addform:edit:date"
+ADD_FORM_EDIT_TIME_CALLBACK = "addform:edit:time"
+ADD_FORM_EDIT_JOB_CALLBACK = "addform:edit:job"
+ADD_FORM_EDIT_WHERE_CALLBACK = "addform:edit:where"
+ADD_FORM_TOGGLE_DURATION_CALLBACK = "addform:toggle:duration"
+ADD_FORM_TOGGLE_REMINDER_CALLBACK = "addform:toggle:reminder"
 SMART_PASTE_ADD_ALL_CALLBACK = "smartpaste:add_all"
 SMART_PASTE_CANCEL_CALLBACK = "smartpaste:cancel"
 SMART_PASTE_ADD_PREFIX = "smartpaste:add:"
@@ -183,128 +183,6 @@ def _parse_schedule_day_arg(arg: str | None, today: dt.date | None = None) -> dt
     raise ValueError("Không đọc được ngày. Dùng: hôm nay, mai, thứ 2..CN, DD/MM hoặc YYYY-MM-DD.")
 
 
-def _parse_add_fields(text: str) -> dict[str, str | None]:
-    fields = {"date": None, "time": None, "job": None, "where": None}
-    labels = {
-        "ngày": "date", "ngay": "date", "date": "date",
-        "thời gian": "time", "thoi gian": "time", "time": "time",
-        "giờ": "time", "gio": "time",
-        "job": "job", "việc": "job", "viec": "job", "làm gì": "job", "lam gi": "job",
-        "where": "where", "địa điểm": "where", "dia diem": "where", "location": "where", "ở đâu": "where", "o dau": "where",
-    }
-    for line in str(text or "").splitlines():
-        if ":" not in line:
-            continue
-        label, raw_value = line.split(":", 1)
-        key = labels.get(label.strip().lower())
-        if key:
-            value = raw_value.strip()
-            fields[key] = value or None
-    if not fields["date"]:
-        raise ValueError("Thiếu mục 'Ngày'.")
-    if not fields["time"]:
-        raise ValueError("Thiếu mục 'Giờ'.")
-    if not fields["job"]:
-        raise ValueError("Thiếu mục 'Làm gì'.")
-    return fields
-
-
-def _parse_input(text: str) -> tuple[str, dt.date, str, str | None]:
-    """
-    Parse 'title-time-location(optional)'.
-
-    Returns:
-        (title, appointment_date, start_time_hhmmss, location)
-    """
-    if "-" not in text:
-        raise ValueError("Thiếu dữ liệu. Dùng format: tieude-thoigian-diadiem(optional)")
-
-    title, rest = text.split("-", 1)
-    title = title.strip()
-    rest = rest.strip()
-
-    if not title:
-        raise ValueError("Tiêu đề không được rỗng.")
-    if not rest:
-        raise ValueError("Thiếu phần thời gian.")
-
-    # Try parsing full remainder as time first.
-    try:
-        appt_date, hhmm = _parse_time_field(rest)
-        return title, appt_date, f"{hhmm}:00", None
-    except ValueError:
-        pass
-
-    # If failed, split from right to support optional location.
-    dash_positions = [i for i, ch in enumerate(rest) if ch == "-"]
-    for pos in reversed(dash_positions):
-        time_candidate = rest[:pos].strip()
-        location_candidate = rest[pos + 1 :].strip()
-        if not time_candidate or not location_candidate:
-            continue
-        try:
-            appt_date, hhmm = _parse_time_field(time_candidate)
-            return title, appt_date, f"{hhmm}:00", location_candidate
-        except ValueError:
-            continue
-
-    raise ValueError(
-        "Không đọc được thời gian. Dùng format: "
-        "tieude-thoigian-diadiem(optional)."
-    )
-
-
-def _looks_like_appointment_message(text: str) -> bool:
-    lower = text.lower()
-    has_time = re.search(r"\b\d{1,2}h\d{2}\b", text) is not None
-    has_short_date = re.search(r"\b\d{1,2}/\d{1,2}(?:/\d{4})?\b", text) is not None
-    has_iso_date = re.search(r"\b\d{4}-\d{2}-\d{2}\b", text) is not None
-
-    if "-" in text:
-        parts = text.split("-", 1)
-        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
-            rest = parts[1]
-            if re.search(r"\b\d{1,2}h\d{2}\b", rest) or re.search(r"\b\d{1,2}/\d{1,2}(?:/\d{4})?\b", rest) or re.search(
-                r"\b\d{4}-\d{2}-\d{2}\b", rest
-            ):
-                return True
-
-    if has_time or has_short_date or has_iso_date:
-        return True
-
-    keywords = ("hẹn", "hen", "họp", "hop", "lịch", "lich", "meeting", "deadline")
-    return any(word in lower for word in keywords)
-
-
-def _normalize_gemini_payload(payload: dict) -> tuple[str, dt.date, str | None, str | None, str | None, str | None, float | None]:
-    """Convert Gemini JSON payload into DB-ready fields."""
-    title = str(payload.get("title") or "").strip()
-    if not title:
-        raise ValueError("Gemini không trả về tiêu đề hợp lệ.")
-
-    appointment_date_raw = str(payload.get("appointment_date") or "").strip()
-    if not appointment_date_raw:
-        raise ValueError("Gemini không trả về ngày hợp lệ.")
-    try:
-        appointment_date = dt.date.fromisoformat(appointment_date_raw)
-    except ValueError as exc:
-        raise ValueError(f"Ngày Gemini trả về không hợp lệ: {appointment_date_raw}") from exc
-
-    start_time = _normalize_time_value(payload.get("start_time"))
-    end_time = _normalize_time_value(payload.get("end_time"))
-    location = _normalize_optional_text(payload.get("location"))
-    note = _normalize_optional_text(payload.get("note"))
-    confidence = payload.get("confidence")
-
-    if confidence is not None:
-        try:
-            confidence = float(confidence)
-        except (TypeError, ValueError):
-            confidence = None
-
-    return title, appointment_date, start_time, end_time, location, note, confidence
-
-
 def _normalize_optional_text(value: object) -> str | None:
     if value is None:
         return None
@@ -312,32 +190,6 @@ def _normalize_optional_text(value: object) -> str | None:
     if not text or text.lower() == "null":
         return None
     return text
-
-
-def _normalize_time_value(value: object) -> str | None:
-    text = _normalize_optional_text(value)
-    if not text:
-        return None
-    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", text)
-    if m:
-        h, mi, s = m.groups()
-        hour, minute, sec = int(h), int(mi), int(s or 0)
-        if 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= sec <= 59:
-            return f"{hour:02d}:{minute:02d}:{sec:02d}"
-    raise ValueError("Thời gian không hợp lệ.")
-
-
-def _normalize_smart_paste_event(payload: dict) -> dict:
-    event = normalize_smart_paste_event(payload)
-
-    return {
-        "title": event.title,
-        "appointment_date": event.appointment_date,
-        "start_time": event.start_time,
-        "end_time": event.end_time,
-        "location": event.location,
-        "note": event.note,
-    }
 
 
 def _build_smart_paste_preview_text(events: list[dict]) -> str:
@@ -408,38 +260,6 @@ def _build_smart_paste_retry_keyboard(batch_id: str) -> dict[str, list[list[dict
     }
 
 
-
-def _parse_time_field(raw: str) -> tuple[dt.date, str]:
-    """Return (date, HH:MM) from accepted HHhMM input patterns."""
-    value = raw.strip()
-    now = local_now()
-
-    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2})h(\d{2})", value)
-    if m:
-        y, mo, d, h, mi = map(int, m.groups())
-        return dt.date(y, mo, d), _validate_hhmm(h, mi)
-
-    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2})h(\d{2})", value)
-    if m:
-        d, mo, y, h, mi = map(int, m.groups())
-        return dt.date(y, mo, d), _validate_hhmm(h, mi)
-
-    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})\s+(\d{1,2})h(\d{2})", value)
-    if m:
-        d, mo, h, mi = map(int, m.groups())
-        return dt.date(now.year, mo, d), _validate_hhmm(h, mi)
-
-    m = re.fullmatch(r"(\d{1,2})h(\d{2})", value)
-    if m:
-        h, mi = map(int, m.groups())
-        return now.date(), _validate_hhmm(h, mi)
-
-    raise ValueError(
-        "Không đọc được thời gian. Dùng một trong các format: "
-        "YYYY-MM-DD HHhMM | DD/MM/YYYY HHhMM | DD/MM HHhMM | HHhMM"
-    )
-
-
 def _validate_hhmm(hour: int, minute: int) -> str:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("Giờ không hợp lệ.")
@@ -463,7 +283,15 @@ def _parse_date_field(raw: str, *, reference_date: dt.date | None = None) -> dt.
         day, month, year = m.groups()
         return dt.date(int(year or base.year), int(month), int(day))
 
-    raise ValueError("Không đọc được ngày. Dùng YYYY-MM-DD hoặc DD/MM hoặc DD/MM/YYYY.")
+    try:
+        from natural_regex_parser import _extract_date
+        parsed_natural, _ = _extract_date(value, base)
+        if parsed_natural:
+            return parsed_natural
+    except Exception:
+        pass
+
+    raise ValueError("Không đọc được ngày. Dùng YYYY-MM-DD hoặc DD/MM hoặc DD/MM/YYYY, hoặc mai/mốt/thứ.")
 
 
 def _parse_clock_parts(raw: str) -> tuple[int, int]:
@@ -482,6 +310,22 @@ def _format_clock_for_add_form(hour: int, minute: int) -> str:
 
 
 def _parse_clock_field(raw: str) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        raise ValueError("Không đọc được giờ. Dùng HHhMM, ví dụ 9h00 hoặc 09h00.")
+
+    m_colon = re.fullmatch(r"(\d{1,2}):(\d{2})(?::\d{2})?", value)
+    if m_colon:
+        h, m = map(int, m_colon.groups()[:2])
+        return f"{_validate_hhmm(h, m)}:00"
+
+    m_h = re.fullmatch(r"(\d{1,2})[hH](\d{2})?", value)
+    if m_h:
+        h_str, m_str = m_h.groups()
+        h = int(h_str)
+        m = int(m_str) if m_str is not None else 0
+        return f"{_validate_hhmm(h, m)}:00"
+
     hour, minute = _parse_clock_parts(raw)
     return f"{_validate_hhmm(hour, minute)}:00"
 
@@ -642,22 +486,17 @@ def _build_exam_list_text(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _parse_add_appointment_payload(text: str) -> tuple[str, dt.date, str | None, str | None]:
-    fields = _parse_add_fields(text)
-    job = fields["job"] or "Lịch cá nhân"
-    where = fields["where"]
-    appointment_date = _parse_date_field(fields["date"] or "")
-    start_time = _parse_clock_field(fields["time"] or "")
-    return job, appointment_date, start_time, where
-
-
 def _new_add_form_state() -> dict[str, object]:
     return {
         "step": "date",
         "date": None,
         "time": None,
+        "end_time": None,
+        "duration_minutes": 60,
         "job": None,
         "where": None,
+        "reminder_minutes": 60,
+        "edit_target": None,
         "appointment_id": uuid.uuid4().hex,
     }
 
@@ -666,12 +505,33 @@ def _is_add_form_complete(state: dict[str, object]) -> bool:
     return bool(state.get("date") and state.get("time") and state.get("job") and state.get("step") == "confirm")
 
 
+def _format_minutes_label(minutes: int) -> str:
+    mins = int(minutes or 60)
+    if mins % 60 == 0:
+        return f"{mins // 60} tiếng"
+    hours = mins // 60
+    rem = mins % 60
+    return f"{hours}h{rem:02d}p" if hours else f"{rem} phút"
+
+
+def _format_time_range_review(start_time: object, end_time: object, duration: object) -> str:
+    st = str(start_time or "").strip()
+    if not st:
+        return "(bỏ trống)"
+    et = str(end_time or "").strip()
+    dur = int(duration) if duration else 60
+    dur_label = _format_minutes_label(dur)
+    if et:
+        return f"{st} - {et} ({dur_label})"
+    return f"{st} ({dur_label})"
+
+
 def _build_add_form_prompt(state: dict[str, object]) -> str:
     step = str(state.get("step") or "date")
     if step == "date":
-        return "Nhập ngày cho lịch hẹn.\nVí dụ: 16/5 hoặc 2026-05-16\nGõ /cancel để hủy."
+        return "Nhập ngày cho lịch hẹn.\nVí dụ: 16/5, mai, thứ 6 hoặc 2026-05-16\nGõ /cancel để hủy."
     if step == "time":
-        return "Nhập giờ bắt đầu.\nVí dụ: 9h00 hoặc 09h00\nGõ /cancel để hủy."
+        return "Nhập giờ bắt đầu (hoặc khung giờ).\nVí dụ: 9h00, 9h-11h hoặc 14h30\nGõ /cancel để hủy."
     if step == "job":
         return "Nhập nội dung công việc.\nVí dụ: Họp nhóm\nGõ /cancel để hủy."
     if step == "where":
@@ -682,8 +542,8 @@ def _build_add_form_prompt(state: dict[str, object]) -> str:
 def _build_add_form_input_markup(state: dict[str, object]) -> dict[str, object]:
     step = str(state.get("step") or "date")
     placeholders = {
-        "date": "Ví dụ: 16/5 hoặc 2026-05-16",
-        "time": "Ví dụ: 9h00 hoặc 09h00",
+        "date": "Ví dụ: 16/5, mai, thứ 6 hoặc 2026-05-16",
+        "time": "Ví dụ: 9h00, 9h-11h hoặc 14h30",
         "job": "Ví dụ: Họp nhóm",
         "where": "Ví dụ: B402",
     }
@@ -699,24 +559,52 @@ def _format_add_form_value(value: object) -> str:
 
 
 def _build_add_form_review_text(state: dict[str, object]) -> str:
+    date_val = _format_add_form_value(state.get("date"))
+    time_val = _format_time_range_review(state.get("time"), state.get("end_time"), state.get("duration_minutes"))
+    job_val = _format_add_form_value(state.get("job"))
+    where_val = _format_add_form_value(state.get("where"))
+    reminder = int(state.get("reminder_minutes") or 60)
+    reminder_val = f"Báo trước {_format_minutes_label(reminder)}"
+
     return (
-        "Mình đã nhận form:\n"
-        f"- Ngày: {_format_add_form_value(state.get('date'))}\n"
-        f"- Giờ: {_format_add_form_value(state.get('time'))}\n"
-        f"- Làm gì: {_format_add_form_value(state.get('job'))}\n"
-        f"- Ở đâu: {_format_add_form_value(state.get('where'))}\n\n"
-        "Nếu ổn thì bấm Done (hoặc gửi /done) để lưu.\n"
-        "Muốn bỏ thì bấm Cancel (hoặc gửi /cancel)."
+        "📋 XÁC NHẬN LỊCH HẸN\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"📅 Ngày: {date_val}\n"
+        f"⏰ Giờ: {time_val}\n"
+        f"📝 Việc: {job_val}\n"
+        f"📍 Nơi: {where_val}\n"
+        f"🔔 Nhắc nhở: {reminder_val}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Bấm Done (hoặc gửi /done) để lưu.\n"
+        "Bấm các nút bên dưới nếu bạn muốn sửa thông tin:"
     )
 
 
-def _build_add_form_keyboard() -> dict[str, list[list[dict[str, str]]]]:
+def _build_add_form_keyboard(state: dict[str, object] | None = None) -> dict[str, list[list[dict[str, str]]]]:
+    st = state or {}
+    duration = int(st.get("duration_minutes") or 60)
+    reminder = int(st.get("reminder_minutes") or 60)
+    dur_label = _format_minutes_label(duration)
+    rem_label = _format_minutes_label(reminder)
+
     return {
         "inline_keyboard": [
             [
                 {"text": "✅ Done", "callback_data": ADD_FORM_DONE_CALLBACK},
                 {"text": "❌ Cancel", "callback_data": ADD_FORM_CANCEL_CALLBACK},
-            ]
+            ],
+            [
+                {"text": "📅 Sửa Ngày", "callback_data": ADD_FORM_EDIT_DATE_CALLBACK},
+                {"text": "⏰ Sửa Giờ", "callback_data": ADD_FORM_EDIT_TIME_CALLBACK},
+            ],
+            [
+                {"text": "📝 Sửa Việc", "callback_data": ADD_FORM_EDIT_JOB_CALLBACK},
+                {"text": "📍 Sửa Nơi", "callback_data": ADD_FORM_EDIT_WHERE_CALLBACK},
+            ],
+            [
+                {"text": f"⏱ Thời lượng: {dur_label}", "callback_data": ADD_FORM_TOGGLE_DURATION_CALLBACK},
+                {"text": f"🔔 Nhắc: {rem_label}", "callback_data": ADD_FORM_TOGGLE_REMINDER_CALLBACK},
+            ],
         ]
     }
 
@@ -733,28 +621,84 @@ def _build_add_form_step_keyboard(state: dict[str, object]) -> dict[str, list[li
 
 
 def _advance_add_form_state(state: dict[str, object], user_text: str) -> str:
-    step = str(state.get("step") or "date")
+    edit_target = state.get("edit_target")
     value = str(user_text or "").strip()
+
+    if edit_target:
+        if edit_target == "date":
+            _parse_date_field(value)
+            state["date"] = value
+            state["edit_target"] = None
+            return _build_add_form_review_text(state)
+        if edit_target == "time":
+            from natural_regex_parser import _add_minutes_to_time, _extract_time_and_duration
+            st, et, dur, _ = _extract_time_and_duration(value)
+            if not st:
+                h, m = _parse_clock_parts(value)
+                st = _format_clock_for_add_form(h, m)
+                dur = int(state.get("duration_minutes") or 60)
+                et = _add_minutes_to_time(st, dur)
+            state["time"] = st
+            state["end_time"] = et
+            state["duration_minutes"] = dur
+            state["edit_target"] = None
+            return _build_add_form_review_text(state)
+        if edit_target == "job":
+            if not value:
+                raise ValueError("Mục 'Làm gì' không được để trống.")
+            state["job"] = value
+            state["edit_target"] = None
+            return _build_add_form_review_text(state)
+        if edit_target == "where":
+            state["where"] = value or None
+            state["edit_target"] = None
+            return _build_add_form_review_text(state)
+
+    step = str(state.get("step") or "date")
     if step == "date":
         _parse_date_field(value)
         state["date"] = value
-        state["step"] = "time"
-        return _build_add_form_prompt(state)
+        if not state.get("time"):
+            state["step"] = "time"
+            return _build_add_form_prompt(state)
+        if not state.get("job"):
+            state["step"] = "job"
+            return _build_add_form_prompt(state)
+        state["step"] = "confirm"
+        return _build_add_form_review_text(state)
+
     if step == "time":
         hour, minute = _parse_clock_parts(value)
-        state["time"] = _format_clock_for_add_form(hour, minute)
-        state["step"] = "job"
-        return _build_add_form_prompt(state)
+        st = _format_clock_for_add_form(hour, minute)
+        dur = int(state.get("duration_minutes") or 60)
+        from natural_regex_parser import _add_minutes_to_time
+        state["time"] = st
+        state["end_time"] = _add_minutes_to_time(f"{hour:02d}:{minute:02d}", dur)
+        state["duration_minutes"] = dur
+        if not state.get("job"):
+            state["step"] = "job"
+            return _build_add_form_prompt(state)
+        state["step"] = "confirm"
+        return _build_add_form_review_text(state)
+
     if step == "job":
         if not value:
             raise ValueError("Mục 'Làm gì' không được để trống.")
         state["job"] = value
+        if not state.get("date"):
+            state["step"] = "date"
+            return _build_add_form_prompt(state)
+        if not state.get("time"):
+            state["step"] = "time"
+            return _build_add_form_prompt(state)
         state["step"] = "where"
         return _build_add_form_prompt(state)
+
     if step == "where":
         state["where"] = value or None
         state["step"] = "confirm"
         return _build_add_form_review_text(state)
+
     raise ValueError("Form thêm lịch đang ở trạng thái không hợp lệ.")
 
 

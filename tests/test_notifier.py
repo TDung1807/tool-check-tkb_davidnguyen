@@ -3,7 +3,6 @@ from unittest.mock import patch
 
 from notifier import (
     _build_combined_message,
-    _compact_course_name,
     _redact_telegram_error,
     send_change_notification,
 )
@@ -21,11 +20,6 @@ class NotifierFormattingTests(unittest.TestCase):
                 self.assertNotIn("123456:secret", redacted)
                 self.assertIn("bot[redacted]/sendMessage", redacted)
 
-    def test_compact_course_name_removes_moodle_prefix(self) -> None:
-        self.assertEqual(
-            _compact_course_name("HK2_2025_501032_Đại số tuyến tính cho Công nghệ thông tin_N02"),
-            "Đại số tuyến tính cho Công nghệ thông tin_N02",
-        )
 
     def test_daily_summary_omits_standalone_elearning_progress_section(self) -> None:
         text = _build_combined_message(

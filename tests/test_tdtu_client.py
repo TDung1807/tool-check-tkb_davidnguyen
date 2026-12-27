@@ -172,6 +172,90 @@ class TestTDTUClient(unittest.TestCase):
             safe_request(mock_sess, "GET", "https://old-stdportal.tdtu.edu.vn/Login/", max_redirects=2)
         self.assertIn("Too many redirects", str(ctx.exception))
 
+    def test_login_sends_request_verification_token_when_present(self) -> None:
+        mock_sess = MagicMock()
+        r1 = MagicMock()
+        r1.status_code = 200
+        r1.url = "https://old-stdportal.tdtu.edu.vn/Login/"
+        r1.text = (
+            '<form class="login100-form">'
+            '<input type="hidden" name="__RequestVerificationToken" value="MOCK_CSRF_TOKEN" />'
+            '<input type="text" name="email" id="txtUser" />'
+            '<input type="password" name="password" id="txtPass" />'
+            '</form>'
+        )
+        r1.cookies = {".AspNetCore.Antiforgery.Test": "cookie_val"}
+        r1.headers = {"Content-Type": "text/html; charset=utf-8"}
+
+        r2 = MagicMock()
+        r2.status_code = 200
+        r2.url = "https://old-stdportal.tdtu.edu.vn/Login/SignIn"
+        r2.json.return_value = {
+            "result": "https://lichhoc-lichthi.tdtu.edu.vn/tkb2.aspx?Token=MOCK_TOK&RequestId=MOCK_REQ"
+        }
+
+        r3 = MagicMock()
+        r3.status_code = 200
+        r3.url = "https://lichhoc-lichthi.tdtu.edu.vn/tkb2.aspx?Token=MOCK_TOK&RequestId=MOCK_REQ"
+        r3.text = '<html><input type="hidden" name="__VIEWSTATE" value="VS"/></html>'
+
+        mock_sess.request.side_effect = [r1, r3]
+        mock_sess.post.return_value = r2
+
+        client = TDTUClient("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET", session=mock_sess)
+        client.login()
+
+        sent_data = mock_sess.post.call_args.kwargs["data"]
+        self.assertEqual(sent_data["__RequestVerificationToken"], "MOCK_CSRF_TOKEN")
+        self.assertEqual(sent_data["user"], "TEST_STUDENT_001")
+        self.assertEqual(sent_data["pass"], "TEST_PASSWORD_NOT_A_SECRET")
+
+    def test_login_rejects_empty_token_in_login_form(self) -> None:
+        session = MagicMock()
+        response = session.request.return_value
+        response.status_code = 200
+        response.text = (
+            '<form class="login100-form"><input name="__RequestVerificationToken" value="  "></form>'
+            '<form><input name="__RequestVerificationToken" value="unrelated"></form>'
+        )
+        response.cookies = {".AspNetCore.Antiforgery.Test": "cookie_val"}
+        client = TDTUClient("TEST_STUDENT_001", "TEST_PASSWORD", session=session)
+        with self.assertRaisesRegex(TDTUAuthenticationError, "missing the request verification token"):
+            client.login()
+        session.post.assert_not_called()
+
+    def test_login_400_logs_sanitized_diagnostic_and_raises(self) -> None:
+        import requests
+
+        mock_sess = MagicMock()
+        r1 = MagicMock()
+        r1.status_code = 200
+        r1.url = "https://old-stdportal.tdtu.edu.vn/Login/"
+        r1.text = '<form class="login100-form"><input type="hidden" name="__RequestVerificationToken" value="SECRET_CSRF_XYZ" /></form>'
+        r1.cookies = {".AspNetCore.Antiforgery.Test": "cookie_val"}
+        r1.headers = {"Content-Type": "text/html; charset=utf-8"}
+
+        r2 = MagicMock()
+        r2.status_code = 400
+        r2.url = "https://old-stdportal.tdtu.edu.vn/Login/SignIn?ReturnURL="
+        r2.headers = {"Content-Type": "text/plain"}
+        r2.cookies = {}
+        r2.raise_for_status.side_effect = requests.HTTPError("400 Client Error: Bad Request")
+
+        mock_sess.request.return_value = r1
+        mock_sess.post.return_value = r2
+
+        client = TDTUClient("TEST_STUDENT_001", "SECRET_PASS_ABC", session=mock_sess)
+        with self.assertLogs("tdtu.client", level="WARNING") as log_ctx:
+            with self.assertRaises(TDTUAuthenticationError):
+                client.login()
+
+        logs = "\n".join(log_ctx.output)
+        self.assertIn("status=400", logs)
+        self.assertIn("csrf_present=True", logs)
+        self.assertNotIn("SECRET_CSRF_XYZ", logs)
+        self.assertNotIn("SECRET_PASS_ABC", logs)
+
 
 if __name__ == "__main__":
     unittest.main()

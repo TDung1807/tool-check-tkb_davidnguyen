@@ -20,7 +20,6 @@ from telegram_mvp_bot import (
     _format_deadline_due,
     _is_add_form_complete,
     _new_add_form_state,
-    _parse_add_fields,
     _parse_schedule_day_arg,
     _skip_add_form_optional_step,
 )
@@ -228,12 +227,6 @@ class BotHelperTests(unittest.TestCase):
         self.assertEqual(_parse_schedule_day_arg("thứ 2", today=today), dt.date(2026, 5, 18))
         self.assertEqual(_parse_schedule_day_arg("20/05", today=today), dt.date(2026, 5, 20))
 
-    def test_parse_add_fields_accepts_missing_values_but_rejects_all_blank(self) -> None:
-        parsed = _parse_add_fields("Ngày: 16/5\nGiờ: 9h00\nLàm gì: Họp nhóm\nỞ đâu: B402")
-
-        self.assertEqual(parsed, {"date": "16/5", "time": "9h00", "job": "Họp nhóm", "where": "B402"})
-        with self.assertRaises(ValueError):
-            _parse_add_fields("Ngày: \nGiờ: 9h00\nLàm gì: Họp nhóm\nỞ đâu: ")
 
     def test_add_form_state_collects_values_step_by_step_and_builds_payload(self) -> None:
         state = _new_add_form_state()
@@ -272,6 +265,29 @@ class BotHelperTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             _advance_add_form_state(state, "9:00")
+
+    def test_parse_clock_field_accepts_colon_and_h_formats(self) -> None:
+        from telegram_mvp_bot import _parse_clock_field
+
+        self.assertEqual(_parse_clock_field("09:00"), "09:00:00")
+        self.assertEqual(_parse_clock_field("9:00"), "09:00:00")
+        self.assertEqual(_parse_clock_field("14:30"), "14:30:00")
+        self.assertEqual(_parse_clock_field("09:00:00"), "09:00:00")
+        self.assertEqual(_parse_clock_field("9h00"), "09:00:00")
+        self.assertEqual(_parse_clock_field("9h"), "09:00:00")
+        self.assertEqual(_parse_clock_field("15h30"), "15:30:00")
+
+    def test_build_add_appointment_from_form_accepts_colon_time(self) -> None:
+        state = {
+            "date": "16/5",
+            "time": "09:00",
+            "job": "Họp nhóm",
+            "where": "B402",
+        }
+        title, appt_date, start_time, location = _build_add_appointment_from_form(state)
+        self.assertEqual(title, "Họp nhóm")
+        self.assertEqual(start_time, "09:00:00")
+        self.assertEqual(location, "B402")
 
 
 if __name__ == "__main__":

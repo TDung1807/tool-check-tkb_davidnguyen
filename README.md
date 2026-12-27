@@ -27,10 +27,13 @@ Google Calendar là nơi lưu trữ lịch. Telegram là giao diện thao tác.
 | `/exam` | Xem lịch thi |
 | `/add` | Thêm lịch thủ công |
 
-Khi chọn **Lịch tuần này** hoặc dùng `/schedule` không kèm ngày, bot sẽ cào toàn bộ
-tuần hiện tại từ cổng TDTU, gửi bản xem trước theo từng ngày và hỏi trước khi
-đồng bộ tuần đó vào Google Calendar. Luồng tự động lúc 05:00 vẫn tiếp tục kiểm
-tra thay đổi và đồng bộ như cũ.
+Khi chọn **Lịch tuần này** hoặc dùng `/schedule` không kèm ngày, bot lấy lịch trực tiếp từ cổng TDTU. Bạn có thể xem lịch trước khi kết nối Google Calendar. Nếu đã kết nối, bạn có thể đồng bộ riêng tuần có lớp đang hiển thị. Lệnh kèm ngày như `/schedule mai` đọc lịch từ Google Calendar của bạn.
+
+Vào tháng 5, 7 và 12, nếu các tuần được kiểm tra đều trống, bot thử học kỳ chính khóa tiếp theo và bỏ qua kỳ dự thính. Khi cổng trả về tuần sắp tới, bot ghi rõ ngày của tuần đó. Đặt `TARGET_SEMESTER` để cố định học kỳ và tắt chuyển kỳ tự động.
+
+Lượt đồng bộ buổi sáng mặc định kiểm tra tuần này và hai tuần tiếp theo. Có thể đặt `CRAWLER_WEEKS_AHEAD` từ 0 đến 12 và `TARGET_SEMESTER` trong GitHub Actions Variables. Webhook trên Render đọc `TARGET_SEMESTER` từ môi trường của dịch vụ.
+
+Để kiểm tra riêng việc lấy lịch, chạy `python run_hour.py --check` hoặc chọn **check_only** khi chạy thủ công workflow **Morning Schedule Sync**. Chế độ này báo số buổi học và số lịch thi, không cập nhật cơ sở dữ liệu, ghi Calendar hay gửi Telegram.
 
 Menu **Cài đặt** gồm:
 

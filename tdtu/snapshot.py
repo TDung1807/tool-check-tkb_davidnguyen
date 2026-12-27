@@ -3,14 +3,18 @@ Portal Snapshot Service for shared single-login portal sync cycles.
 Ensures one authentication session per hourly sync with per-operation FetchResult models.
 """
 
+import datetime as dt
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
+import time_utils
 from tdtu.client import TDTUClient, sanitize_url
 from tdtu.exams.service import fetch_exam_schedule_http
 from tdtu.exceptions import TDTUError
-from tdtu.schedule.service import fetch_schedule_http, get_current_semester_http
+from tdtu.schedule.service import fetch_schedule_batch_http, get_current_semester_http
+from tdtu.semester import resolve_target_semester
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,17 @@ class PortalSnapshot:
     semester: FetchResult[str] = field(default_factory=lambda: FetchResult(success=False, data=None))
     schedule: FetchResult[list[dict[str, Any]]] = field(default_factory=lambda: FetchResult(success=False, data=None))
     exams: FetchResult[list[dict[str, Any]]] = field(default_factory=lambda: FetchResult(success=False, data=None))
+    schedule_window: tuple[dt.datetime, dt.datetime] | None = None
+
+
+def resolve_crawler_weeks_ahead() -> int:
+    """Number of future weeks, excluding the current week."""
+    raw = (os.environ.get("CRAWLER_WEEKS_AHEAD") or "2").strip()
+    try:
+        return min(12, max(0, int(raw)))
+    except ValueError:
+        logger.warning("Invalid CRAWLER_WEEKS_AHEAD=%r, using 2.", raw)
+        return 2
 
 
 def fetch_portal_snapshot(
@@ -41,6 +56,7 @@ def fetch_portal_snapshot(
     password: str,
     weeks_ahead: int | None = None,
     selected_semester: str | None = None,
+    expected_week_start: dt.date | None = None,
 ) -> PortalSnapshot:
     """
     Perform a complete hourly portal sync using ONE login session.
@@ -48,6 +64,7 @@ def fetch_portal_snapshot(
     """
     logger.info("[tdtu.snapshot] Starting single-login portal snapshot")
     snapshot = PortalSnapshot()
+    target_sem = resolve_target_semester(selected_semester)
 
     try:
         with TDTUClient(student_id=student_id, password=password) as client:
@@ -62,12 +79,15 @@ def fetch_portal_snapshot(
 
             # 2. Schedule operation
             try:
-                sched = fetch_schedule_http(
+                batch = fetch_schedule_batch_http(
                     client,
-                    selected_semester=selected_semester,
+                    selected_semester=target_sem,
                     max_weeks=weeks_ahead,
+                    expected_week_start=expected_week_start,
                 )
-                snapshot.schedule = FetchResult(success=True, data=sched, source="http")
+                start = dt.datetime.combine(batch.week_start, dt.time.min, tzinfo=time_utils.local_now().tzinfo)
+                snapshot.schedule_window = (start, start + dt.timedelta(weeks=max(1, weeks_ahead or 1)))
+                snapshot.schedule = FetchResult(success=True, data=batch.rows, source="http")
             except Exception as exc:
                 err_msg = sanitize_url(exc)
                 logger.warning("[tdtu.snapshot] Schedule HTTP fetch failed: %s", err_msg)
@@ -77,7 +97,7 @@ def fetch_portal_snapshot(
             try:
                 exams = fetch_exam_schedule_http(
                     client,
-                    selected_semester=selected_semester,
+                    selected_semester=target_sem,
                 )
                 snapshot.exams = FetchResult(success=True, data=exams, source="http")
             except Exception as exc:

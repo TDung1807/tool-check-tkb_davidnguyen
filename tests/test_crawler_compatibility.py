@@ -1,15 +1,18 @@
+import datetime as dt
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from crawler import fetch_exam_schedule, fetch_schedule
+from crawler import _fetch_schedule_playwright, fetch_exam_schedule, fetch_schedule
 from tdtu.snapshot import fetch_portal_snapshot
+from tdtu.schedule.service import ScheduleBatch
 
 
 class TestCrawlerCompatibility(unittest.TestCase):
 
     @patch("tdtu.snapshot.TDTUClient")
     @patch("tdtu.snapshot.get_current_semester_http")
-    @patch("tdtu.snapshot.fetch_schedule_http")
+    @patch("tdtu.snapshot.fetch_schedule_batch_http")
     @patch("tdtu.snapshot.fetch_exam_schedule_http")
     def test_portal_snapshot_orchestration(
         self,
@@ -22,10 +25,12 @@ class TestCrawlerCompatibility(unittest.TestCase):
         mock_client_cls.return_value.__enter__.return_value = mock_client_instance
 
         mock_get_sem.return_value = "HK1/2026-2027"
-        mock_fetch_sched.return_value = [{"subject_name": "Math"}]
+        mock_fetch_sched.return_value = ScheduleBatch([{"subject_name": "Math"}], dt.date(2026, 8, 31))
         mock_fetch_exams.return_value = [{"subject_name": "Math Exam"}]
 
-        snapshot = fetch_portal_snapshot("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET")
+        snapshot = fetch_portal_snapshot(
+            "TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET", expected_week_start=dt.date(2026, 8, 31)
+        )
 
         self.assertTrue(snapshot.schedule.success)
         self.assertTrue(snapshot.exams.success)
@@ -37,7 +42,33 @@ class TestCrawlerCompatibility(unittest.TestCase):
         mock_client_cls.assert_called_once_with(student_id="TEST_STUDENT_001", password="TEST_PASSWORD_NOT_A_SECRET")
         mock_get_sem.assert_called_once()
         mock_fetch_sched.assert_called_once()
+        self.assertEqual(mock_fetch_sched.call_args.kwargs["expected_week_start"], dt.date(2026, 8, 31))
         mock_fetch_exams.assert_called_once()
+
+    @patch("crawler._get_selected_semester_text", return_value="HK1/2026-2027")
+    @patch("crawler._build_schedule_url", return_value="https://example.edu/schedule")
+    @patch("crawler._click_portal_control")
+    @patch("crawler._goto_next_week", return_value=False)
+    @patch("crawler._parse_schedule_table", return_value=[])
+    @patch("crawler._configure_schedule_filters")
+    @patch("crawler._launch_chromium")
+    @patch("crawler.sync_playwright")
+    def test_playwright_schedule_early_navigation_failure_is_not_authoritative(
+        self, mock_playwright, mock_browser, mock_filters, mock_parse, mock_next,
+        mock_click, mock_url, mock_semester,
+    ) -> None:
+        page = mock_browser.return_value.new_context.return_value.new_page.return_value
+        page.url = "https://example.edu/schedule"
+        page.locator.return_value.count.return_value = 0
+        page.content.return_value = (
+            Path(__file__).parent / "fixtures/tdtu/schedule_weekly_current.html"
+        ).read_text()
+
+        with self.assertRaises(RuntimeError):
+            _fetch_schedule_playwright(
+                "TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET",
+                weeks_ahead=1, expected_week_start=dt.date(2026, 8, 31),
+            )
 
     @patch("crawler._fetch_schedule_playwright")
     @patch("crawler.fetch_schedule_http")
@@ -151,6 +182,44 @@ class TestCrawlerCompatibility(unittest.TestCase):
             self.assertNotIn("Secret Course Alpha", info_logs)
             self.assertNotIn("Secret Subject Name 101", info_logs)
             self.assertIn("Parsed 1 entries from weekly grid table.", info_logs)
+
+    @patch.dict("os.environ", {"TARGET_SEMESTER": "  HK2/2026-2027  "})
+    @patch("crawler.fetch_schedule_http", return_value=[{"subject_name": "Physics"}])
+    @patch("crawler.TDTUClient")
+    def test_fetch_schedule_passes_target_semester_to_http(self, mock_client, mock_http):
+        res = fetch_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET", weeks_ahead=1)
+        self.assertEqual(res, [{"subject_name": "Physics"}])
+        self.assertEqual(mock_http.call_args.kwargs["selected_semester"], "HK2/2026-2027")
+        self.assertEqual(mock_http.call_args.kwargs["max_weeks"], 2)
+
+    @patch.dict("os.environ", {"TARGET_SEMESTER": "  HK2/2026-2027  "})
+    @patch("crawler.fetch_exam_schedule_http", return_value=[{"subject_name": "Math Exam"}])
+    @patch("crawler.TDTUClient")
+    def test_fetch_exam_schedule_passes_target_semester_to_http(self, mock_client, mock_http):
+        res = fetch_exam_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET")
+        self.assertEqual(res, [{"subject_name": "Math Exam"}])
+        self.assertEqual(mock_http.call_args.kwargs["selected_semester"], "HK2/2026-2027")
+
+    @patch.dict("os.environ", {"TARGET_SEMESTER": ""})
+    @patch("crawler.fetch_exam_schedule_http", return_value=[])
+    @patch("crawler.fetch_schedule_http", return_value=[])
+    @patch("crawler.TDTUClient")
+    def test_empty_target_semester_passes_none_to_http(self, mock_client, mock_sched_http, mock_exam_http):
+        fetch_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET")
+        fetch_exam_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET")
+        self.assertIsNone(mock_sched_http.call_args.kwargs["selected_semester"])
+        self.assertIsNone(mock_exam_http.call_args.kwargs["selected_semester"])
+
+    def test_pick_target_semester_raises_when_explicit_target_missing(self):
+        from crawler import _pick_target_semester
+
+        with self.assertRaises(RuntimeError) as cm:
+            _pick_target_semester(
+                [("10", "HK1/2026-2027")],
+                preferred_semester="hk9/2099-2100",
+                current_value="10",
+            )
+        self.assertIn("hk9/2099-2100", str(cm.exception))
 
 
 if __name__ == "__main__":

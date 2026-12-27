@@ -16,7 +16,7 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import Resource, build
 from googleapiclient.errors import HttpError
 
-from time_utils import PERIOD_TIME_RANGES, local_today, period_shift, period_time_range
+from time_utils import PERIOD_TIME_RANGES, local_today, period_time_range
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +28,6 @@ SYNC_SOURCE_EXAM = "exam"
 SYNC_SOURCE_DEADLINE = "deadline"
 
 
-def _managed_source_types_for_crawler_sync() -> frozenset[str]:
-    """Source types owned by ``sync_crawled_data_to_google_calendar``.
-
-    Crawler sync only manages ``class_sessions``, ``exams``, and ``deadlines``. It must never
-    delete events created by Telegram ``/add`` or Smart Paste (``source_type=appointment``).
-    """
-    return frozenset({SYNC_SOURCE_CLASS_SESSION, SYNC_SOURCE_EXAM, SYNC_SOURCE_DEADLINE})
 CALENDAR_API_MAX_ATTEMPTS = 4
 CALENDAR_API_RETRY_STATUSES = {429, 500, 502, 503, 504}
 
@@ -63,6 +56,10 @@ CONTACT_FILE = "contact.txt"
 # Official TDTU period start times from the provided timetable image.
 PERIOD_START: dict[int, str] = {
     period: times[0] for period, times in PERIOD_TIME_RANGES.items()
+}
+
+PERIOD_END: dict[int, str] = {
+    period: times[1] for period, times in PERIOD_TIME_RANGES.items()
 }
 
 
@@ -135,6 +132,7 @@ def sync_crawled_data_to_google_calendar(
     student_id: str | None = None,
     deadlines: list[dict] | None = None,
     deadline_window: tuple[dt.datetime, dt.datetime] | None = None,
+    schedule_window: tuple[dt.datetime, dt.datetime] | None = None,
     *,
     calendar_service=None,
     calendar_id=None,
@@ -146,23 +144,8 @@ def sync_crawled_data_to_google_calendar(
     collected source types are reconciled, protecting existing Calendar events
     during a partial crawler outage.
     """
-    if deadlines is not None:
-        if deadline_window is None:
-            raise ValueError(
-                "deadlines list provided without authoritative deadline_window; sync aborted to prevent global deletion"
-            )
-        if not isinstance(deadline_window, tuple) or len(deadline_window) != 2:
-            raise ValueError("deadline_window must be a 2-tuple of (start, end)")
-        w_start, w_end = deadline_window
-        if not isinstance(w_start, dt.datetime) or not isinstance(w_end, dt.datetime):
-            raise ValueError("deadline_window elements must be datetime instances")
-        if w_start.tzinfo is None or w_end.tzinfo is None:
-            raise ValueError("deadline_window elements must be timezone-aware")
-        if w_start >= w_end:
-            raise ValueError(f"deadline_window start ({w_start}) must be strictly before end ({w_end})")
-
-    if deadlines is None and deadline_window is not None:
-        raise ValueError("deadline_window provided while deadlines is None")
+    _validate_authoritative_window("schedule_window", class_sessions, schedule_window)
+    _validate_authoritative_window("deadline_window", deadlines, deadline_window)
 
     target_date = local_today()
 
@@ -172,6 +155,13 @@ def sync_crawled_data_to_google_calendar(
     sync_items = _build_sync_items_from_sessions(
         session_rows, exam_rows, target_date, deadlines=deadline_rows
     )
+    if schedule_window is not None:
+        for item in sync_items:
+            if item["source_type"] != SYNC_SOURCE_CLASS_SESSION:
+                continue
+            event_start = _parse_calendar_event_start(item["payload"])
+            if event_start is None or not (schedule_window[0] <= event_start < schedule_window[1]):
+                raise ValueError("class session falls outside authoritative schedule_window")
     managed: set[str] = set()
     if class_sessions is not None:
         managed.add(SYNC_SOURCE_CLASS_SESSION)
@@ -185,9 +175,9 @@ def sync_crawled_data_to_google_calendar(
 
     events = [item["payload"] for item in sync_items]
     
-    if calendar_service is not None:
-        if calendar_id is None:
-            raise ValueError("calendar_id must be provided when calendar_service is provided")
+    if calendar_service is not None or calendar_id is not None:
+        if calendar_service is None or not calendar_id:
+            raise ValueError("calendar_service and calendar_id must be provided together")
         service = calendar_service
     else:
         calendar_id = os.environ.get("GOOGLE_CALENDAR_ID", "").strip()
@@ -212,7 +202,10 @@ def sync_crawled_data_to_google_calendar(
         service, service_account_email = _build_calendar_service(service_account_json, service_account_file)
         _validate_calendar_target(service, calendar_id, service_account_email)
 
-    _replace_bot_events_for_range(service, calendar_id, sync_items, student_id, managed, deadline_window=deadline_window)
+    _replace_bot_events_for_range(
+        service, calendar_id, sync_items, student_id, managed,
+        deadline_window=deadline_window, schedule_window=schedule_window,
+    )
 
     logger.info(
         "Synced %d event(s) to Google Calendar '%s' directly from crawler (managed=%s).",
@@ -232,46 +225,45 @@ def sync_schedule_week_to_google_calendar(
     calendar_service=None,
     calendar_id=None,
 ) -> tuple[str, bool]:
-    """Sync only class sessions inside one week, preserving other bot events.
-
-    This is used by the on-demand Telegram preview flow.  Unlike the regular
-    morning reconciliation, it must not delete class events belonging to
-    another week (or exams/deadlines).
-    """
+    """Reconcile the preview's inclusive dates on the requesting user's calendar."""
     if week_end < week_start:
         raise ValueError("week_end must be on or after week_start")
     if calendar_service is None or not calendar_id:
         raise ValueError("calendar_service and calendar_id are required")
 
-    items = _build_sync_items_from_sessions(class_sessions, [], week_start)
-    scoped_items: list[dict] = []
-    for item in items:
-        if item["source_type"] != SYNC_SOURCE_CLASS_SESSION:
-            continue
-        item_start = _parse_calendar_event_start(item["payload"])
-        if item_start is not None and week_start <= item_start.date() <= week_end:
-            scoped_items.append(item)
-    existing_by_key, _ = _list_bot_events(calendar_service, calendar_id)
-    current_keys = {item["source_key"] for item in scoped_items}
-
-    for item in scoped_items:
-        _sync_calendar_item(calendar_service, calendar_id, item, existing_by_key.get(item["source_key"]))
-
-    for source_key, event in existing_by_key.items():
-        if source_key in current_keys or _event_source_type(event) != SYNC_SOURCE_CLASS_SESSION:
-            continue
-        event_start = _parse_calendar_event_start(event)
-        if event_start is None or not (week_start <= event_start.date() <= week_end):
-            continue
-        event_id = str(event.get("id") or "").strip()
-        if event_id:
-            _safe_delete_calendar_event(calendar_service, calendar_id, event_id)
-
-    logger.info(
-        "Synced %d class session(s) for %s..%s to Google Calendar '%s'.",
-        len(scoped_items), week_start, week_end, calendar_id,
+    timezone = ZoneInfo(os.environ.get("APP_TIMEZONE", "Asia/Ho_Chi_Minh"))
+    start = dt.datetime.combine(week_start, dt.time.min, tzinfo=timezone)
+    end = dt.datetime.combine(week_end + dt.timedelta(days=1), dt.time.min, tzinfo=timezone)
+    return sync_crawled_data_to_google_calendar(
+        class_sessions,
+        exams=None,
+        student_id=student_id,
+        schedule_window=(start, end),
+        calendar_service=calendar_service,
+        calendar_id=calendar_id,
     )
-    return "", True
+
+
+def _validate_authoritative_window(
+    name: str,
+    rows: list[dict] | None,
+    window: tuple[dt.datetime, dt.datetime] | None,
+) -> None:
+    if rows is None:
+        if window is not None:
+            raise ValueError(f"{name} provided while source data is None")
+        return
+    if window is None:
+        raise ValueError(f"source list provided without authoritative {name}")
+    if not isinstance(window, tuple) or len(window) != 2:
+        raise ValueError(f"{name} must be a 2-tuple of (start, end)")
+    start, end = window
+    if not isinstance(start, dt.datetime) or not isinstance(end, dt.datetime):
+        raise ValueError(f"{name} elements must be datetime instances")
+    if start.tzinfo is None or end.tzinfo is None or start.utcoffset() is None or end.utcoffset() is None:
+        raise ValueError(f"{name} elements must be timezone-aware")
+    if start >= end:
+        raise ValueError(f"{name} start ({start}) must be strictly before end ({end})")
 
 
 def insert_calendar_event(
@@ -283,6 +275,7 @@ def insert_calendar_event(
     note: str | None,
     *,
     appointment_id: str | None = None,
+    reminder_minutes: int | None = None,
     calendar_service=None,
     calendar_id=None,
 ) -> str:
@@ -292,9 +285,9 @@ def insert_calendar_event(
     only reliable way to distinguish a retried request from a new intentional
     duplicate when the Calendar API response is lost after the server commits.
     """
-    if calendar_service is not None:
-        if calendar_id is None:
-            raise ValueError("calendar_id must be provided when calendar_service is provided")
+    if calendar_service is not None or calendar_id is not None:
+        if calendar_service is None or not calendar_id:
+            raise ValueError("calendar_service and calendar_id must be provided together")
         service = calendar_service
         cal_id = calendar_id
     else:
@@ -323,7 +316,7 @@ def insert_calendar_event(
     except ZoneInfoNotFoundError as exc:
         raise CalendarConfigurationError(f"Invalid APP_TIMEZONE configuration: {timezone}") from exc
 
-    if start_time and end_time and end_time <= start_time:
+    if start_time and end_time and end_time[:5] <= start_time[:5]:
         raise CalendarPersistenceError("Calendar event end time must be after start time.")
 
     stable_appointment_id = str(appointment_id or uuid.uuid4().hex).strip()
@@ -345,7 +338,10 @@ def insert_calendar_event(
             "start": {"dateTime": start_dt.isoformat(), "timeZone": timezone},
             "end": {"dateTime": end_dt.isoformat(), "timeZone": timezone},
         }
-        _apply_default_reminder(payload)
+        if reminder_minutes is not None:
+            _apply_default_reminder(payload, minutes=reminder_minutes)
+        else:
+            _apply_default_reminder(payload)
     else:
         payload = {
             "id": calendar_event_id,
@@ -415,9 +411,9 @@ def fetch_events_from_calendar(
     calendar_id=None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Fetch Calendar events and group classes, appointments, and exams."""
-    if calendar_service is not None:
-        if calendar_id is None:
-            raise ValueError("calendar_id must be provided when calendar_service is provided")
+    if calendar_service is not None or calendar_id is not None:
+        if calendar_service is None or not calendar_id:
+            raise ValueError("calendar_service and calendar_id must be provided together")
         service = calendar_service
         cal_id = calendar_id
     else:
@@ -538,9 +534,9 @@ def fetch_tagged_calendar_events(
     calendar_id=None,
 ) -> list[dict]:
     """Return bot-created tagged events from tomorrow onward by default."""
-    if calendar_service is not None:
-        if calendar_id is None:
-            raise ValueError("calendar_id must be provided when calendar_service is provided")
+    if calendar_service is not None or calendar_id is not None:
+        if calendar_service is None or not calendar_id:
+            raise ValueError("calendar_service and calendar_id must be provided together")
         service = calendar_service
         cal_id = calendar_id
     else:
@@ -669,17 +665,6 @@ def _validate_calendar_target(service: Resource, calendar_id: str, service_accou
                 f"Service account {service_account_email} cannot access calendar '{calendar_id}'. "
                 "Share this calendar with that service account and grant 'Make changes to events'."
             ) from exc
-DEFAULT_SYNC_WEEKS = 16
-
-
-def _calendar_sync_weeks() -> int:
-    try:
-        weeks = int(os.environ.get("GOOGLE_CALENDAR_SYNC_WEEKS", str(DEFAULT_SYNC_WEEKS)))
-    except ValueError:
-        weeks = DEFAULT_SYNC_WEEKS
-    return max(1, weeks)
-
-
 
 
 def _class_session_status_description(session: dict) -> str:
@@ -712,7 +697,8 @@ def _build_sync_items_from_sessions(
         subject = str(session.get("subject_name") or "").strip() or "Lop hoc"
         room = str(session.get("room") or "").strip() or None
         notes = _class_session_status_description(session)
-        session_date = _parse_date(session.get("session_date"), target_date)
+        # A malformed portal date must never become a class on today's calendar.
+        session_date = dt.date.fromisoformat(str(session.get("session_date") or "").strip())
         session_id = str(session.get("id") or "").strip()
 
         computed_times = period_time_range(session.get("start_period"), session.get("end_period"))
@@ -726,19 +712,23 @@ def _build_sync_items_from_sessions(
             computed_times[1] if computed_times else None
         )
         if not end_time:
-            end_base = PERIOD_START.get(
-                _to_int(session.get("end_period")),
-                _fallback_period_time(_to_int(session.get("end_period"))),
-            )
-            end_dt = _to_datetime(session_date, end_base, timezone) + dt.timedelta(minutes=50)
-            end_time = end_dt.strftime("%H:%M")
+            end_period_val = _to_int(session.get("end_period"))
+            if end_period_val in PERIOD_END:
+                end_time = PERIOD_END[end_period_val]
+            else:
+                end_base = PERIOD_START.get(
+                    end_period_val,
+                    _fallback_period_time(end_period_val),
+                )
+                end_dt = _to_datetime(session_date, end_base, timezone) + dt.timedelta(minutes=50)
+                end_time = end_dt.strftime("%H:%M")
 
         start_dt = _to_datetime(session_date, start_time, timezone)
         end_dt = _to_datetime(session_date, end_time, timezone)
         if end_dt <= start_dt:
             end_dt = start_dt + dt.timedelta(minutes=50)
 
-        source_key = _class_session_source_key(session)
+        source_key = _class_session_source_key(session, session_date)
         status = str(session.get("status") or "scheduled").strip()
         color_id = SESSION_STATUS_COLOR_ID.get(status)
         payload = {
@@ -902,14 +892,16 @@ def _build_sync_items_from_sessions(
                 "payload": payload,
             }
         )
-        payload["extendedProperties"] = {
-            "private": {
-                "source": BOT_SOURCE_TAG,
-                "source_type": SYNC_SOURCE_EXAM,
-                "source_key": source_key,
-                "source_hash": source_hash,
-            }
+        exam_private_props = {
+            "source": BOT_SOURCE_TAG,
+            "source_type": SYNC_SOURCE_EXAM,
+            "source_key": source_key,
+            "source_hash": source_hash,
         }
+        exam_type_label = _exam_calendar_type_label(exam_type)
+        if exam_type_label:
+            exam_private_props["exam_type"] = exam_type_label
+        payload["extendedProperties"] = {"private": exam_private_props}
         items.append(
             {
                 "source_type": SYNC_SOURCE_EXAM,
@@ -920,7 +912,7 @@ def _build_sync_items_from_sessions(
         )
 
     items.extend(_build_deadline_sync_items(deadlines or [], timezone))
-    return items
+    return _deduplicate_sync_items(items)
 
 
 def _build_deadline_sync_items(deadlines: list[dict], timezone: str) -> list[dict]:
@@ -1008,6 +1000,109 @@ def _parse_calendar_event_start(event: dict) -> dt.datetime | None:
     return None
 
 
+def _deduplicate_sync_items(sync_items: list[dict]) -> list[dict]:
+    """Keep at most one sync item per non-empty source_key, preserving order."""
+    deduped: list[dict] = []
+    seen_keys: set[str] = set()
+    for item in sync_items:
+        source_key = str(item.get("source_key") or "").strip()
+        if source_key:
+            if source_key in seen_keys:
+                continue
+            seen_keys.add(source_key)
+        deduped.append(item)
+    return deduped
+
+
+def _select_keeper_and_duplicates(
+    events: list[dict],
+    desired_hash: str = "",
+) -> tuple[dict, list[dict]]:
+    """Pick the best existing event to keep and return extra duplicates to delete."""
+    if len(events) == 1:
+        return events[0], []
+
+    def sort_key(idx_event: tuple[int, dict]) -> tuple[bool, str, str, int]:
+        idx, event = idx_event
+        matches_hash = bool(desired_hash and _event_source_hash(event) == desired_hash)
+        updated = str(event.get("updated") or "").strip()
+        created = str(event.get("created") or "").strip()
+        return (matches_hash, updated, created, idx)
+
+    best_idx, keeper = max(enumerate(events), key=sort_key)
+    duplicates = [event for idx, event in enumerate(events) if idx != best_idx]
+    return keeper, duplicates
+
+
+def _normalize_exam_type(value: object) -> str:
+    return _exam_calendar_type_label(value).strip().lower()
+
+
+def _extract_event_exam_type(event: dict, known_types: set[str] | None = None) -> str:
+    props = ((event.get("extendedProperties") or {}).get("private") or {})
+    prop_type = _normalize_exam_type(props.get("exam_type"))
+    if prop_type:
+        return prop_type
+
+    description = str(event.get("description") or "")
+    for line in description.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("loai thi:"):
+            raw_label = stripped.split(":", 1)[1].split(".", 1)[0].strip()
+            normalized = _normalize_exam_type(raw_label)
+            if normalized:
+                return normalized
+
+    summary = str(event.get("summary") or "").strip()
+    if summary.upper().startswith("[EXAM]"):
+        rest = summary[6:].strip()
+        if " - " in rest:
+            prefix = rest.split(" - ", 1)[0].strip()
+            normalized_prefix = _normalize_exam_type(prefix)
+            if normalized_prefix in {"giua ky", "cuoi ky"} or (
+                known_types and normalized_prefix in known_types
+            ):
+                return normalized_prefix
+
+    source_key = _event_source_key(event)
+    if source_key.startswith(f"{SYNC_SOURCE_EXAM}:"):
+        parts = source_key.split(":")
+        # Non-ID exam keys have format exam:YYYY-MM-DD:HH:MM:HH:MM:subject:exam_type
+        if len(parts) >= 8:
+            tail = _normalize_exam_type(parts[-1])
+            if tail:
+                return tail
+    return ""
+
+
+def _should_delete_orphaned_exam(event: dict, current_exam_types: set[str]) -> bool:
+    summary_lower = str(event.get("summary") or "").strip().lower()
+    if "ghi chú" in summary_lower or "ghi chu" in summary_lower:
+        return True
+
+    event_exam_type = _extract_event_exam_type(event, known_types=current_exam_types)
+    if not event_exam_type:
+        return bool(current_exam_types)
+    return event_exam_type in current_exam_types
+
+
+def _compute_exam_sync_window(exam_items: list[dict]) -> tuple[dt.datetime, dt.datetime] | None:
+    exam_starts = [
+        dt_obj
+        for item in exam_items
+        if (dt_obj := _parse_calendar_event_start(item.get("payload") or {})) is not None
+    ]
+    if not exam_starts:
+        return None
+    tz = exam_starts[0].tzinfo
+    min_date = min(dt_obj.date() for dt_obj in exam_starts)
+    max_date = max(dt_obj.date() for dt_obj in exam_starts)
+    return (
+        dt.datetime.combine(min_date, dt.time.min, tzinfo=tz),
+        dt.datetime.combine(max_date + dt.timedelta(days=1), dt.time.min, tzinfo=tz),
+    )
+
+
 def _replace_bot_events_for_range(
     service: Resource,
     calendar_id: str,
@@ -1015,6 +1110,7 @@ def _replace_bot_events_for_range(
     student_id: str | None,
     managed_source_types: frozenset[str] | set[str],
     deadline_window: tuple[dt.datetime, dt.datetime] | None = None,
+    schedule_window: tuple[dt.datetime, dt.datetime] | None = None,
 ) -> None:
     """Reconcile bot-owned events with the desired ``sync_items``.
 
@@ -1022,10 +1118,95 @@ def _replace_bot_events_for_range(
     ``managed_source_types`` are eligible for deletion. This guarantees that
     one sync entry (e.g. the crawler sync) never purges events owned by
     another entry (e.g. appointments created by Telegram ``/add``).
+    Exams are reconciled within the crawled exam date window (when non-empty)
+    and scoped to the crawled exam types.
     """
-    existing_by_key, legacy_events = _list_bot_events(service, calendar_id)
-    current_keys = {item["source_key"] for item in sync_items}
     managed = frozenset(managed_source_types)
+    if SYNC_SOURCE_CLASS_SESSION in managed:
+        _validate_authoritative_window("schedule_window", [], schedule_window)
+
+    sync_items = _deduplicate_sync_items(sync_items)
+    desired_hash_by_key = {
+        item["source_key"]: str(item.get("source_hash") or "").strip()
+        for item in sync_items
+        if item.get("source_key")
+    }
+
+    existing_by_key: dict[str, dict] = {}
+    legacy_events: list[dict] = []
+    duplicate_deleted = 0
+
+    def _register_candidates(
+        grouped_events: dict[str, list[dict]],
+        *,
+        source_type: str,
+        window: tuple[dt.datetime, dt.datetime] | None = None,
+    ) -> int:
+        nonlocal duplicate_deleted
+        registered = 0
+        for source_key, events in grouped_events.items():
+            matched: list[dict] = []
+            for event in events:
+                if _event_source_type(event) != source_type:
+                    continue
+                if window is not None:
+                    event_start = _parse_calendar_event_start(event)
+                    if event_start is None or not (window[0] <= event_start < window[1]):
+                        continue
+                matched.append(event)
+            if not matched:
+                continue
+            keeper, duplicates = _select_keeper_and_duplicates(
+                matched,
+                desired_hash=desired_hash_by_key.get(source_key, ""),
+            )
+            existing_by_key[source_key] = keeper
+            registered += 1
+            keeper_id = str(keeper.get("id") or "").strip()
+            for dup in duplicates:
+                dup_id = str(dup.get("id") or "").strip()
+                if dup_id and dup_id != keeper_id:
+                    _safe_delete_calendar_event(service, calendar_id, dup_id)
+                    duplicate_deleted += 1
+        return registered
+
+    for source_type, window in (
+        (SYNC_SOURCE_CLASS_SESSION, schedule_window),
+        (SYNC_SOURCE_DEADLINE, deadline_window),
+    ):
+        if source_type not in managed or window is None:
+            continue
+        source_events, source_legacy = _list_bot_events(service, calendar_id, window=window)
+        legacy_events.extend(source_legacy)
+        in_window_count = _register_candidates(source_events, source_type=source_type, window=window)
+        logger.info(
+            "%s reconciliation queried %d existing event(s) inside authoritative window.",
+            source_type, in_window_count,
+        )
+
+    exam_items = [item for item in sync_items if item.get("source_type") == SYNC_SOURCE_EXAM]
+    exam_window = _compute_exam_sync_window(exam_items) if (SYNC_SOURCE_EXAM in managed and exam_items) else None
+    current_exam_types = {
+        exam_type
+        for item in exam_items
+        if (exam_type := _extract_event_exam_type(item.get("payload") or {}))
+    }
+
+    if SYNC_SOURCE_EXAM in managed and exam_items:
+        if exam_window is not None:
+            source_events, source_legacy = _list_bot_events(service, calendar_id, window=exam_window)
+            legacy_events.extend(source_legacy)
+            _register_candidates(source_events, source_type=SYNC_SOURCE_EXAM, window=exam_window)
+
+        for source_key in {item["source_key"] for item in exam_items if item["source_key"] not in existing_by_key}:
+            source_events, source_legacy = _list_bot_events(service, calendar_id, source_key=source_key)
+            legacy_events.extend(source_legacy)
+            _register_candidates(source_events, source_type=SYNC_SOURCE_EXAM)
+
+    if duplicate_deleted:
+        logger.info("Deleted %d duplicate bot event(s) sharing an existing source_key.", duplicate_deleted)
+
+    current_keys = {item["source_key"] for item in sync_items}
 
     sid = student_id or os.environ.get("STUDENT_ID", "")
     now_utc = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -1034,6 +1215,8 @@ def _replace_bot_events_for_range(
     for item in sync_items:
         existing = existing_by_key.get(item["source_key"])
         synced_event = _sync_calendar_item(service, calendar_id, item, existing)
+        if synced_event and synced_event.get("id"):
+            existing_by_key[item["source_key"]] = synced_event
         fallback_event_id = existing.get("id") if existing else ""
         fallback_event_link = existing.get("htmlLink") if existing else ""
         synced_event_id = str(synced_event.get("id") or fallback_event_id or "").strip() or None
@@ -1061,37 +1244,35 @@ def _replace_bot_events_for_range(
             len(legacy_events),
         )
 
-    deleted_count = 0
-    skipped_other_owner: list[str] = []
+    deleted_by_source = {
+        SYNC_SOURCE_CLASS_SESSION: 0,
+        SYNC_SOURCE_DEADLINE: 0,
+        SYNC_SOURCE_EXAM: 0,
+    }
     for source_key, event in existing_by_key.items():
         if source_key in current_keys:
             continue
         event_source_type = _event_source_type(event)
         if event_source_type not in managed:
-            skipped_other_owner.append(source_key)
             continue
-
-        # Window safety guard for deadlines: PRESERVE deadlines outside [window_start, window_end)
-        if event_source_type == SYNC_SOURCE_DEADLINE:
-            if deadline_window is None:
-                logger.warning("Skipping deadline deletion because deadline_window is missing.")
+        if event_source_type == SYNC_SOURCE_EXAM:
+            if not exam_items or exam_window is None:
                 continue
-            window_start, window_end = deadline_window
             event_start_dt = _parse_calendar_event_start(event)
-            if event_start_dt is None:
-                logger.warning(
-                    "Preserving deadline event because its start time could not be parsed: %s",
-                    source_key,
-                )
+            if event_start_dt is None or not (exam_window[0] <= event_start_dt < exam_window[1]):
                 continue
-            if not (window_start <= event_start_dt < window_end):
-                logger.debug("Preserving Google deadline event outside sync window: %s", source_key)
+            if not _should_delete_orphaned_exam(event, current_exam_types):
+                continue
+        else:
+            window = schedule_window if event_source_type == SYNC_SOURCE_CLASS_SESSION else deadline_window
+            event_start_dt = _parse_calendar_event_start(event)
+            if window is None or event_start_dt is None or not (window[0] <= event_start_dt < window[1]):
                 continue
 
         event_id = str(event.get("id") or "").strip()
         if event_id:
             _safe_delete_calendar_event(service, calendar_id, event_id)
-            deleted_count += 1
+            deleted_by_source[event_source_type] += 1
         state_rows.append(
             {
                 "student_id": sid,
@@ -1105,18 +1286,9 @@ def _replace_bot_events_for_range(
             }
         )
 
-    if skipped_other_owner:
-        logger.warning(
-            "Sync (managed=%s) skipped %d event(s) owned by other source types.",
-            sorted(managed),
-            len(skipped_other_owner),
-        )
-    if deleted_count:
-        logger.info(
-            "Sync (managed=%s) deleted %d stale event(s).",
-            sorted(managed),
-            deleted_count,
-        )
+    for source_type, count in deleted_by_source.items():
+        if count:
+            logger.info("Deleted %d stale %s event(s) inside authoritative window.", count, source_type)
 
     # Note: Bypassing DB, so we do not call upsert_calendar_sync_state here.
 
@@ -1134,30 +1306,46 @@ def _safe_delete_calendar_event(service: Resource, calendar_id: str, event_id: s
         logger.warning("Calendar event %s was already deleted; continuing.", event_id)
 
 
-def _list_bot_events(service: Resource, calendar_id: str) -> tuple[dict[str, dict], list[dict]]:
-    existing_by_key: dict[str, dict] = {}
+def _list_bot_events(
+    service: Resource,
+    calendar_id: str,
+    *,
+    window: tuple[dt.datetime, dt.datetime] | None = None,
+    source_key: str | None = None,
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    if (window is None) == (source_key is None):
+        raise ValueError("Calendar event listing requires exactly one window or source_key")
+    events_by_key: dict[str, list[dict]] = {}
     legacy_events: list[dict] = []
     page_token: str | None = None
+    list_kwargs = {
+        "calendarId": calendar_id,
+        "singleEvents": False,
+        "privateExtendedProperty": (
+            f"source={BOT_SOURCE_TAG}" if window is not None else f"source_key={source_key}"
+        ),
+        "maxResults": 2500,
+    }
+    if window is not None:
+        list_kwargs["timeMin"] = window[0].isoformat()
+        list_kwargs["timeMax"] = window[1].isoformat()
 
     while True:
         response = _execute_calendar_request(
             "calendar list bot events",
             lambda pt=page_token: (
                 service.events()
-                .list(
-                    calendarId=calendar_id,
-                    singleEvents=False,
-                    privateExtendedProperty=f"source={BOT_SOURCE_TAG}",
-                    maxResults=2500,
-                    pageToken=pt,
-                )
+                .list(**list_kwargs, pageToken=pt)
                 .execute()
             ),
         )
         for event in response.get("items", []):
-            source_key = _event_source_key(event)
-            if source_key:
-                existing_by_key[source_key] = event
+            props = (event.get("extendedProperties") or {}).get("private") or {}
+            if props.get("source") != BOT_SOURCE_TAG:
+                continue
+            event_source_key = _event_source_key(event)
+            if event_source_key:
+                events_by_key.setdefault(event_source_key, []).append(event)
             else:
                 legacy_events.append(event)
 
@@ -1165,7 +1353,7 @@ def _list_bot_events(service: Resource, calendar_id: str) -> tuple[dict[str, dic
         if not page_token:
             break
 
-    return existing_by_key, legacy_events
+    return events_by_key, legacy_events
 
 
 def _sync_calendar_item(
@@ -1249,16 +1437,24 @@ def _event_source_hash(event: dict) -> str:
     return str(props.get("source_hash") or "").strip()
 
 
-def _class_session_source_key(session: dict) -> str:
+def _class_session_source_key(session: dict, session_date: dt.date) -> str:
     session_id = str(session.get("id") or "").strip()
     if session_id:
         return f"{SYNC_SOURCE_CLASS_SESSION}:{session_id}"
 
     subject = _normalize_value(session.get("subject_name"))
-    session_date = _parse_date(session.get("session_date"), local_today()).isoformat()
     start_time = _display_time(session.get("start_time"))
+    if not start_time:
+        start_p = _to_int(session.get("start_period"))
+        if start_p in PERIOD_START:
+            start_time = PERIOD_START[start_p]
     end_time = _display_time(session.get("end_time"))
-    return f"{SYNC_SOURCE_CLASS_SESSION}:{session_date}:{start_time}:{end_time}:{subject}"
+    if not end_time:
+        end_p = _to_int(session.get("end_period"))
+        if end_p in PERIOD_END:
+            end_time = PERIOD_END[end_p]
+    status = _normalize_value(session.get("status") or "scheduled")
+    return f"{SYNC_SOURCE_CLASS_SESSION}:{session_date}:{start_time}:{end_time}:{subject}:{status}"
 
 
 def _appointment_source_key(appointment: dict) -> str:

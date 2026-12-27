@@ -20,6 +20,7 @@ Usage::
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -27,7 +28,9 @@ from dataclasses import dataclass, field
 
 import crypto
 import db
+import time_utils
 from db import User
+from tdtu.snapshot import PortalSnapshot, resolve_crawler_weeks_ahead
 
 logger = logging.getLogger(__name__)
 
@@ -212,13 +215,30 @@ def _diff_summary(
     return "\n".join(parts) if parts else "- Có thay đổi trong lịch"
 
 
+def fetch_user_snapshot(student_id: str, password: str) -> PortalSnapshot:
+    """Use the same portal request in the morning job and its read-only check."""
+    from tdtu import fetch_portal_snapshot
+    from tdtu.semester import resolve_target_semester
+
+    today = time_utils.local_today()
+    monday = today - dt.timedelta(days=today.weekday())
+    target = resolve_target_semester()
+    return fetch_portal_snapshot(
+        student_id,
+        password,
+        weeks_ahead=1 + resolve_crawler_weeks_ahead(),
+        selected_semester=target,
+        expected_week_start=None if target else monday,
+    )
+
+
 def sync_one_user(user: User) -> SyncResult:
     """Run the full crawl-compare-sync cycle for one user.
 
     Returns a :class:`SyncResult` with ``has_changes=True`` when the
     schedule/exam data differs from the stored snapshot.
     """
-    logger.info("Syncing user %s (MSSV=%s)…", user.telegram_id, user.mssv)
+    logger.info("Fetching timetable for morning sync.")
 
     if not user.google_refresh_token or not user.google_calendar_id:
         return SyncResult(error="Chưa kết nối Google Calendar.")
@@ -232,14 +252,12 @@ def sync_one_user(user: User) -> SyncResult:
 
     # 2. Crawl TDTU portal
     try:
-        from tdtu import fetch_portal_snapshot
-
-        snapshot = fetch_portal_snapshot(user.mssv, password, weeks_ahead=3)
+        snapshot = fetch_user_snapshot(user.mssv, password)
     except Exception as exc:
         logger.exception("Crawl failed for user %s", user.telegram_id)
         return SyncResult(error=f"Lỗi crawl TDTU: {exc}")
 
-    if not snapshot.schedule.success:
+    if not snapshot.schedule.success or snapshot.schedule.data is None or not snapshot.schedule_window:
         return SyncResult(error=f"Lỗi lấy thời khóa biểu: {snapshot.schedule.error or 'Không có dữ liệu'}")
 
     schedule = snapshot.schedule.data
@@ -289,6 +307,7 @@ def sync_one_user(user: User) -> SyncResult:
                 student_id=user.mssv,
                 deadlines=elearning_deadlines,
                 deadline_window=deadline_window,
+                schedule_window=snapshot.schedule_window,
                 calendar_service=cal_service,
                 calendar_id=user.google_calendar_id,
             )

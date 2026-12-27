@@ -30,6 +30,10 @@ from tdtu import (
     fetch_schedule_http,
     get_current_semester_http,
 )
+from tdtu.semester import resolve_target_semester
+from tdtu.exams.parser import parse_exam_html, validate_exam_tab_structure
+from tdtu.exceptions import TDTUParsingError
+from tdtu.schedule.parser import parse_week_start
 from time_utils import local_today
 
 logger = logging.getLogger(__name__)
@@ -306,10 +310,16 @@ def fetch_schedule(
 
     http_required = os.environ.get("TDTU_HTTP_REQUIRED", "").lower() in ("true", "1", "yes")
 
+    target_sem = resolve_target_semester()
+
     # --- PRIMARY: Authenticated HTTP Crawler ---
     try:
         with TDTUClient(sid, pwd) as client:
-            http_schedule = fetch_schedule_http(client, max_weeks=total_weeks)
+            http_schedule = fetch_schedule_http(
+                client,
+                selected_semester=target_sem,
+                max_weeks=total_weeks,
+            )
             logger.info("[crawler] HTTP fetch_schedule succeeded with %d rows", len(http_schedule))
             return http_schedule
     except Exception as exc:
@@ -321,7 +331,12 @@ def fetch_schedule(
     return _fetch_schedule_playwright(sid, pwd, weeks_ahead=weeks_ahead)
 
 
-def _fetch_schedule_playwright(sid: str, pwd: str, weeks_ahead: int | None = None) -> list[dict]:
+def _fetch_schedule_playwright(
+    sid: str,
+    pwd: str,
+    weeks_ahead: int | None = None,
+    expected_week_start: datetime.date | None = None,
+) -> list[dict]:
     """Execute Playwright schedule crawl strictly (no HTTP attempt)."""
     schedule: list[dict] = []
     extra_weeks = _resolve_weeks_ahead(weeks_ahead)
@@ -471,8 +486,21 @@ def _fetch_schedule_playwright(sid: str, pwd: str, weeks_ahead: int | None = Non
                 extra_weeks,
             )
             all_rows: list[dict] = []
+            first_week_start = None
             for index in range(total_weeks):
                 logger.info("Parsing week %d/%d.", index + 1, total_weeks)
+                actual_week_start = parse_week_start(page.content())
+                if first_week_start is None:
+                    first_week_start = actual_week_start
+                    if expected_week_start is not None and first_week_start != expected_week_start:
+                        raise RuntimeError(
+                            f"Schedule starts at {first_week_start}, expected {expected_week_start}"
+                        )
+                expected_crawled_week = first_week_start + datetime.timedelta(weeks=index)
+                if actual_week_start != expected_crawled_week:
+                    raise RuntimeError(
+                        f"Schedule week +{index} starts at {actual_week_start}, expected {expected_crawled_week}"
+                    )
                 week_rows = _parse_schedule_table(page, sid)
                 if week_rows:
                     all_rows.extend(week_rows)
@@ -484,11 +512,7 @@ def _fetch_schedule_playwright(sid: str, pwd: str, weeks_ahead: int | None = Non
                     break
 
                 if not _goto_next_week(page):
-                    logger.warning(
-                        "Could not navigate to next week after week %d. Keeping partial multi-week data.",
-                        index + 1,
-                    )
-                    break
+                    raise RuntimeError(f"Could not navigate to schedule week +{index + 1}")
 
             schedule = _deduplicate_schedule_rows(all_rows)
 
@@ -581,10 +605,12 @@ def fetch_exam_schedule(
     exams: list[dict] = []
     http_required = os.environ.get("TDTU_HTTP_REQUIRED", "").lower() in ("true", "1", "yes")
 
+    target_sem = resolve_target_semester()
+
     # --- PRIMARY: Authenticated HTTP Exam Crawler ---
     try:
         with TDTUClient(sid, pwd) as client:
-            http_exams = fetch_exam_schedule_http(client)
+            http_exams = fetch_exam_schedule_http(client, selected_semester=target_sem)
             logger.info("[crawler] HTTP fetch_exam_schedule succeeded with %d rows", len(http_exams))
             return http_exams
     except Exception as exc:
@@ -900,206 +926,63 @@ def _extract_exam_date_from_text(text: str) -> str:
     return parsed.isoformat()
 
 
-def _parse_exam_table(page) -> list[dict]:
-    """Parse exam rows from any table with exam-like headers on current page/frames."""
-    script = r"""
-        () => {
-            const contexts = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => {
-                try { return f.contentDocument; } catch { return null; }
-            }).filter(Boolean)];
-
-            const rows = [];
-            const parseDate = (text) => {
-                const m = (text || "").match(/(\d{1,2})[\/\.-](\d{1,2})(?:[\/\.-](\d{2,4}))?/);
-                if (!m) return "";
-                const d = parseInt(m[1], 10);
-                const mo = parseInt(m[2], 10);
-                let y = m[3] ? parseInt(m[3], 10) : (new Date()).getFullYear();
-                if (y < 100) y += 2000;
-                if (!d || !mo || !y) return "";
-                return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-            };
-            const parseTime = (text) => {
-                const m = (text || "").match(/(\d{1,2})[:h](\d{2})/i);
-                if (!m) return "";
-                return `${String(parseInt(m[1], 10)).padStart(2, "0")}:${m[2]}`;
-            };
-
-            for (const doc of contexts) {
-                for (const table of Array.from(doc.querySelectorAll("table"))) {
-                    const head = Array.from(table.querySelectorAll("tr:first-child th, tr:first-child td"))
-                        .map((c) => (c.innerText || "").trim().toLowerCase());
-                    const allHead = head.join(" ");
-                    const hasSubject = /(^|\s)(môn|mon|subject)($|\s|\|)/i.test(allHead) && !/monday/i.test(allHead);
-                    const hasDate = /(ngày|ngay|date)/.test(allHead);
-                    const hasTime = /(giờ|gio|time)/.test(allHead);
-                    if (!hasSubject || (!hasDate && !hasTime)) continue;
-
-                    const idxSubject = head.findIndex((h) => /(^|\s)(môn|mon|subject)($|\s|\|)/i.test(h) && !/monday/i.test(h));
-                    const idxDate = head.findIndex((h) => /(ngày|ngay|date)/.test(h));
-                    const idxTime = head.findIndex((h) => /(giờ|gio|time)/.test(h));
-                    const idxRoom = head.findIndex((h) => /(phòng|phong|room)/.test(h));
-                    const idxType = head.findIndex((h) => /(hình thức|hinh thuc|type|loại|loai)/.test(h));
-
-                    const trs = Array.from(table.querySelectorAll("tr")).slice(1);
-                    for (const tr of trs) {
-                        const tds = Array.from(tr.querySelectorAll("td")).map((c) => (c.innerText || "").trim());
-                        if (!tds.length) continue;
-                        const subject = idxSubject >= 0 ? (tds[idxSubject] || "") : "";
-                        if (!subject) continue;
-                        const dateText = idxDate >= 0 ? (tds[idxDate] || "") : tds.join(" ");
-                        const dateIso = parseDate(dateText);
-                        if (!dateIso) continue;
-                        const timeText = idxTime >= 0 ? (tds[idxTime] || "") : tds.join(" ");
-                        const start = parseTime(timeText);
-                        let end = "";
-                        const range = (timeText || "").match(
-                            /(\d{1,2}[:h]\d{2})\s*(?:-|–|—|to|đến|den|->|~)\s*(\d{1,2}[:h]\d{2})/i
-                        );
-                        if (range) {
-                            end = parseTime(range[2]);
-                        }
-                        rows.push({
-                            subject_name: subject,
-                            exam_date: dateIso,
-                            start_time: start,
-                            end_time: end,
-                            exam_room: idxRoom >= 0 ? (tds[idxRoom] || "") : "",
-                            exam_type: idxType >= 0 ? (tds[idxType] || "") : "",
-                            notes: "Crawled from exam schedule",
-                        });
-                    }
-                }
-            }
-            return rows;
-        }
-    """
+def _parse_exam_table(
+    page,
+    *,
+    tab_arg: str | None = None,
+    default_exam_type: str = "",
+    semester_hint: str = "",
+) -> list[dict]:
+    """Parse exam rows from current page/frames via unified tdtu.exams.parser."""
+    html_docs: list[str] = []
     try:
-        rows = page.evaluate(script) or []
+        main_html = page.content()
+        if main_html:
+            html_docs.append(main_html)
     except Exception:
-        rows = []
+        pass
 
-    rows.extend(_parse_exam_grid_cells(page))
+    try:
+        frames = getattr(page, "frames", None) or []
+        main_frame = getattr(page, "main_frame", None)
+        for frame in frames:
+            if main_frame is not None and frame == main_frame:
+                continue
+            try:
+                frame_html = frame.content()
+                if frame_html:
+                    html_docs.append(frame_html)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    has_scoped_table = (
+        tab_arg is not None
+        and any(validate_exam_tab_structure(html, tab_arg) for html in html_docs)
+    )
+    effective_tab_arg = tab_arg if has_scoped_table else None
+
+    rows: list[dict] = []
+    for html in html_docs:
+        try:
+            rows.extend(
+                parse_exam_html(
+                    html,
+                    default_exam_type=default_exam_type,
+                    semester_hint=semester_hint,
+                    tab_arg=effective_tab_arg,
+                )
+            )
+        except TDTUParsingError as exc:
+            logger.warning("Exam HTML parsing failed for tab_arg=%s: %s", effective_tab_arg, exc)
+
     return _deduplicate_exam_rows(rows)
 
 
 def _parse_exam_grid_cells(page) -> list[dict]:
-    """Parse exam rows from grid-style cells containing Ngay thi/Gio thi text."""
-    script = r"""
-        () => {
-            const contexts = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => {
-                try { return f.contentDocument; } catch { return null; }
-            }).filter(Boolean)];
-
-            const rows = [];
-            const parseDateIso = (text) => {
-                const m = (text || "").match(/(\d{1,2})[\/\.-](\d{1,2})(?:[\/\.-](\d{2,4}))?/);
-                if (!m) return "";
-                const d = parseInt(m[1], 10);
-                const mo = parseInt(m[2], 10);
-                let y = m[3] ? parseInt(m[3], 10) : (new Date()).getFullYear();
-                if (y < 100) y += 2000;
-                if (!d || !mo || !y) return "";
-                return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-            };
-            const parseTime = (text) => {
-                const m = (text || "").match(/(\d{1,2})[:h](\d{2})/i);
-                if (!m) return "";
-                return `${String(parseInt(m[1], 10)).padStart(2, "0")}:${m[2]}`;
-            };
-
-            for (const doc of contexts) {
-                const cells = Array.from(doc.querySelectorAll("td, div"));
-                for (const cell of cells) {
-                    const text = (cell.innerText || "").trim();
-                    if (!text) continue;
-
-                    const lowered = text.toLowerCase();
-                    if (!/(ngày\s*thi|ngay\s*thi|date)/i.test(lowered)) continue;
-                    if (!/(giờ\s*thi|gio\s*thi|time)/i.test(lowered)) continue;
-
-                    let subject = "";
-                    const pOrB = cell.querySelector("p, b");
-                    if (pOrB) {
-                        const clone = pOrB.cloneNode(true);
-                        clone.querySelectorAll(".lbl-lang").forEach((el) => el.remove());
-                        subject = (clone.innerText || "").trim();
-                    }
-                    if (!subject) {
-                        const lines = text
-                            .split("\n")
-                            .map((line) => (line || "").trim())
-                            .filter((line) => line.length > 0);
-                        if (lines.length > 0) {
-                            subject = (lines[0] || "").split("|")[0].trim();
-                        }
-                    }
-                    subject = subject.split("|")[0].trim();
-                    if (!subject) continue;
-
-                    const dateMatch = text.match(/(?:ngày\s*thi|ngay\s*thi|date)[^\d]*(\d{1,2}[\/\.-]\d{1,2}(?:[\/\.-]\d{2,4})?)/i);
-                    const examDate = dateMatch ? parseDateIso(dateMatch[1]) : parseDateIso(text);
-                    if (!examDate) continue;
-
-                    const timeMatch = text.match(/(?:giờ\s*thi|gio\s*thi|time)[^\d]*(\d{1,2}[:h]\d{2})/i);
-                    const start = timeMatch ? parseTime(timeMatch[1]) : parseTime(text);
-
-                    let end = "";
-                    const range = (text || "").match(
-                        /(\d{1,2}[:h]\d{2})\s*(?:-|–|—|to|đến|den|->|~)\s*(\d{1,2}[:h]\d{2})/i
-                    );
-                    if (range) {
-                        end = parseTime(range[2]);
-                    } else if (start) {
-                        const durMatch = text.match(/(?:thời\s*lượng|duration)[^\d]*(\d+)\s*(?:phút|minute|m|min)?/i);
-                        if (durMatch) {
-                            const durMins = parseInt(durMatch[1], 10);
-                            const parts = start.split(":");
-                            const totalMins = parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10) + durMins;
-                            const eh = Math.floor(totalMins / 60) % 24;
-                            const em = totalMins % 60;
-                            end = `${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")}`;
-                        }
-                    }
-
-                    let room = "";
-                    const roomMatch = text.match(/(?:phòng\s*thi|phong\s*thi|phòng|room)\s*(?:\|[^\n:]*)?[:\-]?\s*([A-Za-z0-9_\.-]+)/i);
-                    if (roomMatch) {
-                        room = roomMatch[1].trim();
-                    }
-
-                    const codeMatch = text.match(/\((\d{5,7})\)/);
-                    const code = codeMatch ? codeMatch[1] : "";
-                    const grpMatch = text.match(/(?:nhóm|group)\s*(?:\|[^\n:]*)?[:\-]?\s*(\w+)/i);
-                    const grp = grpMatch ? grpMatch[1] : "";
-                    const subgrpMatch = text.match(/(?:tổ|sub-group)\s*(?:\|[^\n:]*)?[:\-]?\s*(\w+)/i);
-                    const subgrp = subgrpMatch ? subgrpMatch[1] : "";
-
-                    const notesParts = ["Crawled from exam grid"];
-                    if (code) notesParts.push(`Mã MH: ${code}`);
-                    if (grp) notesParts.push(`Nhóm: ${grp}`);
-                    if (subgrp) notesParts.push(`Tổ: ${subgrp}`);
-
-                    rows.push({
-                        subject_name: subject,
-                        exam_date: examDate,
-                        start_time: start,
-                        end_time: end,
-                        exam_room: room,
-                        exam_type: "",
-                        notes: notesParts.join(" - "),
-                    });
-                }
-            }
-
-            return rows;
-        }
-    """
-
-    try:
-        return page.evaluate(script) or []
-    except Exception:
-        return []
+    """Deprecated wrapper; exam grid parsing is unified in _parse_exam_table -> tdtu.exams.parser."""
+    return _parse_exam_table(page)
 
 
 def _parse_exam_table_with_filters(page) -> list[dict]:
@@ -1122,8 +1005,14 @@ def _parse_exam_table_with_filters(page) -> list[dict]:
                 page.wait_for_load_state("domcontentloaded", timeout=30_000)
 
             _scroll_exam_page_to_bottom(page)
-            rows = _parse_exam_table(page)
             exam_type_text = str(target.get("text") or "").strip()
+            tab_arg = "0" if target["group"] == "midterm" else "1"
+            rows = _parse_exam_table(
+                page,
+                tab_arg=tab_arg,
+                default_exam_type=exam_type_text,
+                semester_hint=semester_label,
+            )
             if exam_type_text:
                 for row in rows:
                     if not str(row.get("exam_type") or "").strip():
@@ -1137,7 +1026,7 @@ def _parse_exam_table_with_filters(page) -> list[dict]:
         if semester_changed:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
         _scroll_exam_page_to_bottom(page)
-        return _parse_exam_table(page)
+        return _parse_exam_table(page, semester_hint=semester_label)
 
     combined_rows: list[dict] = []
     for target in type_targets:
@@ -1146,8 +1035,15 @@ def _parse_exam_table_with_filters(page) -> list[dict]:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
 
         _scroll_exam_page_to_bottom(page)
-        rows = _parse_exam_table(page)
         exam_type_text = str(target.get("text") or "").strip()
+        group = target.get("group") or _exam_type_group(exam_type_text)
+        tab_arg = "0" if group == "midterm" else ("1" if group == "final" else None)
+        rows = _parse_exam_table(
+            page,
+            tab_arg=tab_arg,
+            default_exam_type=exam_type_text,
+            semester_hint=semester_label,
+        )
         if exam_type_text:
             for row in rows:
                 if not str(row.get("exam_type") or "").strip():
@@ -1257,7 +1153,21 @@ def _click_exam_type_by_group(page, group: str) -> bool:
                 if not candidate.is_visible():
                     continue
                 candidate.click(timeout=10_000)
-                page.wait_for_load_state("domcontentloaded", timeout=30_000)
+                page.wait_for_load_state("domcontentloaded", timeout=PORTAL_CONTROL_TIMEOUT_MS)
+                expected_table = "#LichThi1_GiuaKyTable" if group == "midterm" else "#LichThi1_CuoiKyTable"
+                if hasattr(page, "wait_for_selector"):
+                    try:
+                        page.wait_for_selector(
+                            expected_table,
+                            state="attached",
+                            timeout=PORTAL_CONTROL_TIMEOUT_MS,
+                        )
+                    except PlaywrightTimeoutError:
+                        logger.debug(
+                            "Timed out waiting for exam table %s after clicking group=%s tab.",
+                            expected_table,
+                            group,
+                        )
                 logger.info("Selected exam type tab/button for group=%s using selector=%s", group, selector)
                 return True
         except Exception as exc:
@@ -1794,8 +1704,9 @@ def _goto_next_week(page) -> bool:
 
 
 def _configure_schedule_filters(page) -> None:
-    """Select semester, select weekly view, then wait for its grid."""
-    _select_semester_if_available(page)
+    """Keep the portal's semester selection unless explicitly overridden."""
+    if (os.environ.get("TARGET_SEMESTER") or "").strip():
+        _select_semester_if_available(page)
     _switch_to_week_view_if_available(page)
     try:
         page.wait_for_selector(
@@ -1876,7 +1787,8 @@ def _get_current_semester_playwright(sid: str, pwd: str) -> str:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
 
             page.goto(SCHEDULE_URL_BASE, wait_until="domcontentloaded", timeout=60_000)
-            _select_semester_if_available(page)
+            if (os.environ.get("TARGET_SEMESTER") or "").strip():
+                _select_semester_if_available(page)
             return _get_selected_semester_text(page)
         except Exception:
             return "unknown"
@@ -1913,7 +1825,7 @@ def _get_selected_semester_text(page) -> str:
 
 def _select_semester_if_available(page) -> bool:
     """Select a likely semester option from any visible dropdown, if present."""
-    preferred_semester = (os.environ.get("TARGET_SEMESTER") or "").strip().lower()
+    preferred_semester = (resolve_target_semester() or "").lower()
 
     for select in page.locator("select").all():
         try:
@@ -1965,6 +1877,8 @@ def _select_semester_if_available(page) -> bool:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
             logger.info("Selected semester option: %s", target_text)
             return True
+        except RuntimeError:
+            raise
         except Exception as exc:
             logger.debug("Skipping non-semester select due to error: %s", exc)
 
@@ -1984,7 +1898,7 @@ def _pick_target_semester(
             if preferred_semester in text.lower():
                 logger.info("Using TARGET_SEMESTER override: %s", text)
                 return value, text
-        logger.warning("TARGET_SEMESTER=%s not found in dropdown options.", preferred_semester)
+        raise RuntimeError(f"TARGET_SEMESTER={preferred_semester!r} not found in dropdown options.")
 
     # 2) Date-based default:
     #    Jan-May  -> HK2/(year-1)-year

@@ -3,6 +3,13 @@ from fastapi.testclient import TestClient
 import webhook_app
 
 
+def test_health_identifies_render_revision_without_changing_response_body(monkeypatch):
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "1234abcd" * 5)
+    response = TestClient(webhook_app.app).get("/health")
+    assert response.json() == {"status": "ok"}
+    assert response.headers["X-Bot-Revision"] == "1234abcd1234"
+
+
 def test_public_home_and_privacy_pages_are_available_without_authentication():
     client = TestClient(webhook_app.app)
 

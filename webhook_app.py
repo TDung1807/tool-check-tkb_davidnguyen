@@ -24,7 +24,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import requests
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Response
 
 from calendar_sync import (
     SYNC_SOURCE_DEADLINE,
@@ -54,7 +54,13 @@ from smart_paste import (
 from telegram_mvp_bot import (
     ADD_FORM_CANCEL_CALLBACK,
     ADD_FORM_DONE_CALLBACK,
+    ADD_FORM_EDIT_DATE_CALLBACK,
+    ADD_FORM_EDIT_JOB_CALLBACK,
+    ADD_FORM_EDIT_TIME_CALLBACK,
+    ADD_FORM_EDIT_WHERE_CALLBACK,
     ADD_FORM_SKIP_WHERE_CALLBACK,
+    ADD_FORM_TOGGLE_DURATION_CALLBACK,
+    ADD_FORM_TOGGLE_REMINDER_CALLBACK,
     SMART_PASTE_ADD_ALL_CALLBACK,
     SMART_PASTE_ADD_PREFIX,
     SMART_PASTE_CANCEL_CALLBACK,
@@ -65,6 +71,7 @@ from telegram_mvp_bot import (
     _build_add_appointment_from_form,
     _build_add_form_keyboard,
     _build_add_form_raw_input,
+    _build_add_form_review_text,
     _build_appointment_confirmation,
     _build_deadline_detail_text,
     _build_deadline_keyboard,
@@ -179,18 +186,17 @@ def _build_status_text(user: db.User | None = None) -> str:
     return "\n".join(lines)
 
 
-def _current_week() -> tuple[dt.date, dt.date]:
-    start = local_today() - dt.timedelta(days=local_today().weekday())
-    return start, start + dt.timedelta(days=6)
+def _week_start(day: dt.date) -> dt.date:
+    return day - dt.timedelta(days=day.weekday())
 
 
 def _build_week_schedule_text(rows: list[dict], week_start: dt.date, week_end: dt.date) -> str:
     lines = [
-        f"Lịch học tuần {week_start.strftime('%d/%m')}–{week_end.strftime('%d/%m/%Y')}",
+        f"Lịch học tuần {week_start:%d/%m/%Y}–{week_end:%d/%m/%Y}",
         "",
     ]
     if not rows:
-        lines.append("Không có lịch học trong tuần này. Nhưng nhớ check lại thường xuyên nha broo")
+        lines.append("Cổng TDTU chưa có buổi học nào trong tuần trên.")
         return "\n".join(lines)
     by_date: dict[str, list[dict]] = {}
     for row in rows:
@@ -226,28 +232,35 @@ def _schedule_preview_keyboard(token: str) -> dict[str, list[list[dict[str, str]
 
 def _crawl_week_schedule(user: db.User) -> tuple[list[dict], dt.date, dt.date]:
     password = crypto.decrypt(user.encrypted_pass)
-    snapshot = fetch_portal_snapshot(user.mssv, password, weeks_ahead=1)
-    if not snapshot.schedule.success:
+    current_start = _week_start(local_today())
+    snapshot = fetch_portal_snapshot(
+        user.mssv, password, weeks_ahead=1, expected_week_start=current_start,
+    )
+    if not snapshot.schedule.success or snapshot.schedule.data is None:
         raise RuntimeError(snapshot.schedule.error or "Không lấy được lịch học từ cổng TDTU.")
-    week_start, week_end = _current_week()
-    rows = []
-    for row in snapshot.schedule.data or []:
-        try:
-            session_date = dt.date.fromisoformat(str(row.get("session_date") or ""))
-        except ValueError:
-            logger.warning("Skipping schedule row without valid session_date: %r", row)
-            continue
-        if week_start <= session_date <= week_end:
-            rows.append(row)
-    return rows, week_start, week_end
+    # Semester rollover can return the first teaching week of the next term.
+    rows = snapshot.schedule.data
+    week_start = snapshot.schedule_window[0].date() if snapshot.schedule_window else current_start
+    if week_start < current_start or any(
+        _week_start(dt.date.fromisoformat(row["session_date"])) != week_start for row in rows
+    ):
+        raise ValueError("Dữ liệu lịch học đã cũ hoặc không khớp với tuần trên cổng TDTU.")
+    return rows, week_start, week_start + dt.timedelta(days=6)
 
 
 def _send_week_schedule_preview(token: str, chat_id: str, user: db.User) -> None:
+    _SCHEDULE_PREVIEWS.pop(chat_id, None)
     try:
         rows, week_start, week_end = _crawl_week_schedule(user)
-    except Exception as exc:
+    except Exception:
         logger.exception("Could not crawl weekly schedule for user %s", user.telegram_id)
-        _send_text(token, chat_id, f"⚠️ Không lấy được lịch tuần này: {exc}")
+        _send_text(token, chat_id, "⚠️ Không lấy được lịch học từ cổng TDTU. Bạn thử lại sau nhé.")
+        return
+    text = _build_week_schedule_text(rows, week_start, week_end)
+    if week_start > local_today():
+        text = "Cổng TDTU trả về lịch của một tuần sắp tới.\n\n" + text
+    if not rows or not user.has_google:
+        _send_text(token, chat_id, text)
         return
     preview_token = uuid.uuid4().hex
     _SCHEDULE_PREVIEWS[chat_id] = {
@@ -256,9 +269,10 @@ def _send_week_schedule_preview(token: str, chat_id: str, user: db.User) -> None
         "week_start": week_start,
         "week_end": week_end,
         "user_id": user.telegram_id,
+        "mssv": user.mssv,
+        "calendar_id": user.google_calendar_id,
     }
-    text = _build_week_schedule_text(rows, week_start, week_end)
-    text += "\n\nBạn có muốn đồng bộ lịch tuần này vào Google Calendar không?"
+    text += "\n\nBạn có muốn đồng bộ tuần trên vào Google Calendar không?"
     _send_text_with_keyboard(token, chat_id, text, _schedule_preview_keyboard(preview_token))
 
 
@@ -297,7 +311,6 @@ from pydantic import BaseModel
 from fastapi.responses import FileResponse, RedirectResponse
 
 import db
-import crypto
 from telegram_auth import verify_init_data, InitDataError
 from google_oauth import build_auth_url, exchange_code, get_calendar_service
 
@@ -459,7 +472,10 @@ def public_privacy():
 
 
 @app.get(HEALTH_PATH)
-def health() -> dict[str, str]:
+def health(response: Response) -> dict[str, str]:
+    revision = os.environ.get("RENDER_GIT_COMMIT", "")
+    if re.fullmatch(r"[0-9a-f]{40}", revision):
+        response.headers["X-Bot-Revision"] = revision[:12]
     return {"status": "ok"}
 
 
@@ -649,11 +665,12 @@ def _get_setup_url() -> str:
     host = os.environ.get("TELEGRAM_WEBHOOK_URL", "").replace("/telegram/webhook", "")
     return f"{host}/app"
 
-def _require_user(token: str, chat_id: str) -> db.User | None:
-    """Return User if fully connected, otherwise send setup prompt and return None."""
+def _require_user(token: str, chat_id: str, *, portal_only: bool = False) -> db.User | None:
+    """A read-only portal preview does not need a linked Google Calendar."""
     user = db.get_user(int(chat_id))
-    if not user or not user.is_fully_setup:
-        text = "⚠️ Bạn chưa kết nối với tài khoản portal và Google Calendar.\nVui lòng bấm nút bên dưới để tiến hành kết nối."
+    if not user or not (user.has_tdtu if portal_only else user.is_fully_setup):
+        services = "cổng TDTU" if portal_only else "cổng TDTU và Google Calendar"
+        text = f"⚠️ Bạn cần kết nối với {services}.\nVui lòng bấm nút bên dưới để tiến hành kết nối."
         _send_text_with_keyboard(token, chat_id, text, _build_main_menu_keyboard(_get_setup_url()))
         return None
     return user
@@ -753,6 +770,32 @@ def _clear_inline_keyboard(token: str, chat_id: str, message_id: str | None) -> 
         logger.debug("Could not clear Smart Paste keyboard: %s", type(exc).__name__)
 
 
+def _edit_or_send_add_form_review(
+    token: str,
+    chat_id: str,
+    state: dict[str, object],
+    message_id: str | int | None = None,
+) -> None:
+    text = _build_add_form_review_text(state)
+    keyboard = _build_add_form_keyboard(state)
+    if message_id:
+        try:
+            _telegram_post(
+                token,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": int(message_id),
+                    "text": text,
+                    "reply_markup": keyboard,
+                },
+            )
+            return
+        except (TelegramDeliveryError, ValueError) as exc:
+            logger.debug("editMessageText failed, falling back to send: %s", type(exc).__name__)
+    _send_text_with_keyboard(token, chat_id, text, keyboard)
+
+
 def _parse_smart_paste_callback(data: str, chat_id: str) -> tuple[str, str | None]:
     if data == SMART_PASTE_ADD_ALL_CALLBACK:
         batch = _SMART_PASTE_STATES.active_batch_for_chat(chat_id)
@@ -813,10 +856,13 @@ def telegram_webhook(
                     _send_text_with_keyboard(token, chat_id, "⚙️ Cài đặt", _build_settings_keyboard())
                     return {"ok": True}
                     
-                user = _require_user(token, chat_id)
+                user = _require_user(token, chat_id, portal_only=data == MENU_SCHEDULE_CALLBACK)
                 if not user:
                     return {"ok": True}
-                    
+                if data == MENU_SCHEDULE_CALLBACK:
+                    _send_week_schedule_preview(token, chat_id, user)
+                    return {"ok": True}
+
                 cal_kwargs = _get_cal_kwargs(user)
 
                 if data == MENU_TODAY_CALLBACK:
@@ -828,8 +874,6 @@ def telegram_webhook(
                         _build_today_appointments_text(rows),
                         _build_main_menu_keyboard(),
                     )
-                elif data == MENU_SCHEDULE_CALLBACK:
-                    _send_week_schedule_preview(token, chat_id, user)
                 elif data == MENU_DEADLINE_CALLBACK:
                     rows = fetch_tagged_calendar_events(SYNC_SOURCE_DEADLINE, **cal_kwargs)
                     keyboard = _build_deadline_keyboard(rows)
@@ -904,17 +948,27 @@ def telegram_webhook(
                 return {"ok": True}
 
             if data.startswith((SCHEDULE_SYNC_PREFIX, SCHEDULE_CANCEL_PREFIX)):
+                _answer_callback(token, callback_query)
                 preview = _SCHEDULE_PREVIEWS.get(chat_id)
                 action, preview_token = data.split(":", 1)
                 if not preview or preview.get("token") != preview_token:
-                    _send_text(token, chat_id, "Preview lịch học đã hết hạn. Bạn bấm Lịch học để xem lại nhé.")
+                    _send_text(token, chat_id, "Lịch xem trước đã hết hạn. Bạn dùng /schedule để xem lại nhé.")
                     return {"ok": True}
+                _SCHEDULE_PREVIEWS.pop(chat_id, None)
                 if action == "schedule_cancel":
-                    _SCHEDULE_PREVIEWS.pop(chat_id, None)
-                    _send_text(token, chat_id, "Đã bỏ qua đồng bộ lịch tuần này.")
+                    _send_text(token, chat_id, "Đã bỏ qua đồng bộ lịch học.")
                     return {"ok": True}
                 user = _require_user(token, chat_id)
                 if not user:
+                    return {"ok": True}
+                if (
+                    not preview["rows"]
+                    or preview["week_end"] < local_today()
+                    or preview["user_id"] != user.telegram_id
+                    or preview["mssv"] != user.mssv
+                    or preview["calendar_id"] != user.google_calendar_id
+                ):
+                    _send_text(token, chat_id, "Lịch xem trước đã hết hạn. Bạn dùng /schedule để xem lại nhé.")
                     return {"ok": True}
                 try:
                     sync_schedule_week_to_google_calendar(
@@ -924,18 +978,68 @@ def telegram_webhook(
                         user.mssv,
                         **_get_cal_kwargs(user),
                     )
-                    _send_text(token, chat_id, "Ok bro! Đã đồng bộ lịch học tuần này vào Google Calendar.")
-                except Exception as exc:
+                except Exception:
                     logger.exception("On-demand weekly Calendar sync failed for user %s", user.telegram_id)
-                    _send_text(token, chat_id, f"⚠️ Sync Google Calendar thất bại: {exc}")
-                finally:
-                    _SCHEDULE_PREVIEWS.pop(chat_id, None)
+                    _send_text(token, chat_id, "⚠️ Không đồng bộ được lịch học vào Google Calendar.")
+                    return {"ok": True}
+                _send_text(
+                    token, chat_id,
+                    f"Đã đồng bộ lịch học từ {preview['week_start']:%d/%m/%Y} "
+                    f"đến {preview['week_end']:%d/%m/%Y} vào Google Calendar.",
+                )
                 return {"ok": True}
 
             _answer_callback(token, callback_query)
             if data == ADD_FORM_CANCEL_CALLBACK:
                 _ADD_FORM_STATES.pop(chat_id, None)
+                callback_message_id = _callback_message_id(callback_query)
+                _clear_inline_keyboard(token, chat_id, callback_message_id)
                 _send_text(token, chat_id, "Đã hủy form thêm lịch.")
+                return {"ok": True}
+
+            if data == ADD_FORM_TOGGLE_DURATION_CALLBACK:
+                state = _ADD_FORM_STATES.get(chat_id)
+                if not state:
+                    _send_text(token, chat_id, "Form đã hết hạn. Bạn dùng /add để tạo lại nhé.")
+                    return {"ok": True}
+                durations = [30, 60, 90, 120, 180]
+                current_dur = int(state.get("duration_minutes") or 60)
+                next_dur = durations[(durations.index(current_dur) + 1) % len(durations)] if current_dur in durations else 60
+                state["duration_minutes"] = next_dur
+                if state.get("time"):
+                    from natural_regex_parser import _add_minutes_to_time
+                    state["end_time"] = _add_minutes_to_time(str(state["time"]), next_dur)
+                callback_message_id = _callback_message_id(callback_query)
+                _edit_or_send_add_form_review(token, chat_id, state, callback_message_id)
+                return {"ok": True}
+
+            if data == ADD_FORM_TOGGLE_REMINDER_CALLBACK:
+                state = _ADD_FORM_STATES.get(chat_id)
+                if not state:
+                    _send_text(token, chat_id, "Form đã hết hạn. Bạn dùng /add để tạo lại nhé.")
+                    return {"ok": True}
+                reminders = [15, 30, 60, 120, 180]
+                current_rem = int(state.get("reminder_minutes") or 60)
+                next_rem = reminders[(reminders.index(current_rem) + 1) % len(reminders)] if current_rem in reminders else 60
+                state["reminder_minutes"] = next_rem
+                callback_message_id = _callback_message_id(callback_query)
+                _edit_or_send_add_form_review(token, chat_id, state, callback_message_id)
+                return {"ok": True}
+
+            if data in {ADD_FORM_EDIT_DATE_CALLBACK, ADD_FORM_EDIT_TIME_CALLBACK, ADD_FORM_EDIT_JOB_CALLBACK, ADD_FORM_EDIT_WHERE_CALLBACK}:
+                state = _ADD_FORM_STATES.get(chat_id)
+                if not state:
+                    _send_text(token, chat_id, "Form đã hết hạn. Bạn dùng /add để tạo lại nhé.")
+                    return {"ok": True}
+                target = data.split(":")[-1]
+                state["edit_target"] = target
+                prompts = {
+                    "date": "Nhập ngày mới cho lịch hẹn (Ví dụ: mai, thứ 6, 16/5 hoặc 2026-05-16):",
+                    "time": "Nhập giờ mới cho lịch hẹn (Ví dụ: 9h00, 9h-11h hoặc 14h30):",
+                    "job": "Nhập nội dung công việc mới:",
+                    "where": "Nhập địa điểm mới:",
+                }
+                _send_text(token, chat_id, prompts.get(target, "Nhập thông tin mới:"))
                 return {"ok": True}
 
             if data in {ADD_FORM_DONE_CALLBACK, ADD_FORM_SKIP_WHERE_CALLBACK}:
@@ -949,26 +1053,36 @@ def telegram_webhook(
                     except ValueError as exc:
                         _send_text(token, chat_id, str(exc))
                         return {"ok": True}
-                    _send_text_with_keyboard(token, chat_id, reply, _build_add_form_keyboard())
+                    _send_text_with_keyboard(token, chat_id, reply, _build_add_form_keyboard(state))
                     return {"ok": True}
                 if not _is_add_form_complete(state):
                     _send_add_form_step(token, chat_id, state, prefix="Bạn chưa điền xong form.")
                     return {"ok": True}
-                title, appt_date, start_time, location = _build_add_appointment_from_form(state)
+                try:
+                    title, appt_date, start_time, location = _build_add_appointment_from_form(state)
+                except ValueError as exc:
+                    _send_text(token, chat_id, f"⚠️ Thông tin chưa hợp lệ: {exc}")
+                    return {"ok": True}
                 appointment_id = str(state.setdefault("appointment_id", uuid.uuid4().hex))
                 user = _require_user(token, chat_id)
-                if not user: return {"ok": True}
+                if not user:
+                    return {"ok": True}
+                end_time = str(state.get("end_time") or "").strip() or None
+                reminder_minutes = int(state.get("reminder_minutes") or 60)
                 insert_calendar_event(
                     title=title,
                     appointment_date=appt_date,
                     start_time=start_time,
-                    end_time=None,
+                    end_time=end_time,
                     location=location,
                     note=_build_add_form_raw_input(state),
                     appointment_id=appointment_id,
+                    reminder_minutes=reminder_minutes,
                     **_get_cal_kwargs(user),
                 )
                 _ADD_FORM_STATES.pop(chat_id, None)
+                callback_message_id = _callback_message_id(callback_query)
+                _clear_inline_keyboard(token, chat_id, callback_message_id)
                 _send_text(token, chat_id, _build_appointment_confirmation(title, appt_date, start_time, location))
                 return {"ok": True}
 
@@ -1160,17 +1274,27 @@ def telegram_webhook(
             if not _is_add_form_complete(form_state):
                 _send_add_form_step(token, chat_id, form_state, prefix="Bạn chưa điền xong form.")
                 return {"ok": True}
-            title, appt_date, start_time, location = _build_add_appointment_from_form(form_state)
+            user = _require_user(token, chat_id)
+            if not user:
+                return {"ok": True}
+            try:
+                title, appt_date, start_time, location = _build_add_appointment_from_form(form_state)
+            except ValueError as exc:
+                _send_text(token, chat_id, f"⚠️ Thông tin chưa hợp lệ: {exc}")
+                return {"ok": True}
             appointment_id = str(form_state.setdefault("appointment_id", uuid.uuid4().hex))
+            end_time = str(form_state.get("end_time") or "").strip() or None
+            reminder_minutes = int(form_state.get("reminder_minutes") or 60)
             insert_calendar_event(
                 title=title,
                 appointment_date=appt_date,
                 start_time=start_time,
-                end_time=None,
+                end_time=end_time,
                 location=location,
                 note=_build_add_form_raw_input(form_state),
                 appointment_id=appointment_id,
-                **cal_kwargs,
+                reminder_minutes=reminder_minutes,
+                **_get_cal_kwargs(user),
             )
             _ADD_FORM_STATES.pop(chat_id, None)
             _send_text(token, chat_id, _build_appointment_confirmation(title, appt_date, start_time, location))
@@ -1183,7 +1307,7 @@ def telegram_webhook(
                 _send_add_form_step(token, chat_id, form_state, prefix=str(exc))
                 return {"ok": True}
             if _is_add_form_complete(form_state):
-                _send_text_with_keyboard(token, chat_id, reply, _build_add_form_keyboard())
+                _send_text_with_keyboard(token, chat_id, reply, _build_add_form_keyboard(form_state))
             else:
                 _send_add_form_step(token, chat_id, form_state)
             return {"ok": True}
@@ -1203,8 +1327,12 @@ def telegram_webhook(
             user = db.get_user(int(chat_id)); _send_text_with_keyboard(token, chat_id, _build_status_text(user), _build_main_menu_keyboard(_get_setup_url() if not user or not user.is_fully_setup else None))
             return {"ok": True}
             
-        user = _require_user(token, chat_id)
+        is_week_preview = command in {"/schedule", "/scheduel"} and lowered == command_token
+        user = _require_user(token, chat_id, portal_only=is_week_preview)
         if not user:
+            return {"ok": True}
+        if is_week_preview:
+            _send_week_schedule_preview(token, chat_id, user)
             return {"ok": True}
         cal_kwargs = _get_cal_kwargs(user)
 
@@ -1227,24 +1355,62 @@ def telegram_webhook(
             return {"ok": True}
         if command in {"/schedule", "/scheduel"}:
             parts = text.split(maxsplit=1)
-            if len(parts) == 1:
-                _send_week_schedule_preview(token, chat_id, user)
-                return {"ok": True}
             try:
-                target_date = _parse_schedule_day_arg(parts[1] if len(parts) > 1 else None)
+                target_date = _parse_schedule_day_arg(parts[1])
             except ValueError as exc:
                 _send_text(token, chat_id, str(exc))
                 return {"ok": True}
-            rows, _, _ = fetch_events_from_calendar(target_date)
+            rows, _, _ = fetch_events_from_calendar(target_date, **cal_kwargs)
             _send_text(token, chat_id, _build_schedule_text(rows, target_date))
             return {"ok": True}
-        if command == "/add" and lowered == command_token:
+        if command == "/add":
             active = _SMART_PASTE_STATES.active_batch_for_chat(chat_id)
             if active:
                 _SMART_PASTE_STATES.cancel(chat_id, active.batch_id)
+
+            arg_text = text[len(command_token):].strip()
+            if not arg_text:
+                state = _new_add_form_state()
+                _ADD_FORM_STATES[chat_id] = state
+                _send_add_form_step(token, chat_id, state, prefix="Bắt đầu form thêm lịch.")
+                return {"ok": True}
+
+            from natural_regex_parser import parse_quick_add
+            res = parse_quick_add(arg_text, reference_date=local_today())
             state = _new_add_form_state()
+            if res.appointment_date:
+                state["date"] = res.appointment_date.strftime("%d/%m/%Y")
+            if res.start_time:
+                state["time"] = res.start_time
+            if res.end_time:
+                state["end_time"] = res.end_time
+            if res.duration_minutes:
+                state["duration_minutes"] = res.duration_minutes
+            if res.location:
+                state["where"] = res.location
+            if res.reminder_minutes:
+                state["reminder_minutes"] = res.reminder_minutes
+            if res.title:
+                state["job"] = res.title
+
             _ADD_FORM_STATES[chat_id] = state
-            _send_add_form_step(token, chat_id, state, prefix="Bắt đầu form thêm lịch.")
+            if res.is_complete:
+                state["step"] = "confirm"
+                _send_text_with_keyboard(
+                    token,
+                    chat_id,
+                    _build_add_form_review_text(state),
+                    _build_add_form_keyboard(state),
+                )
+            else:
+                first_missing = res.missing_fields[0] if res.missing_fields else "date"
+                state["step"] = first_missing
+                _send_add_form_step(
+                    token,
+                    chat_id,
+                    state,
+                    prefix="Mình đã nhận diện một phần thông tin, bạn bổ sung tiếp nhé:",
+                )
             return {"ok": True}
         if lowered.startswith("/"):
             _send_main_menu(token, chat_id, prefix="Mình chưa nhận ra lệnh đó.")
@@ -1310,6 +1476,14 @@ def telegram_webhook(
     except TelegramDeliveryError as exc:
         logger.warning("Telegram delivery failed while processing webhook: status=%s", exc.status_code)
         raise HTTPException(status_code=503, detail="Telegram delivery temporarily failed") from exc
+    except (CalendarConfigurationError, CalendarPersistenceError) as exc:
+        logger.warning("Calendar operation failed: %s", exc)
+        if chat_id:
+            try:
+                _send_text(token, chat_id, f"⚠️ Lỗi Google Calendar: {exc}")
+            except TelegramDeliveryError:
+                raise HTTPException(status_code=503, detail="Telegram delivery temporarily failed")
+        return {"ok": True}
     except Exception:
         logger.exception("Webhook processing failed")
         if chat_id:

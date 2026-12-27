@@ -2,8 +2,9 @@
 Schedule service for orchestrating HTTP timetable retrieval and semester selection.
 """
 
+import datetime as dt
 import logging
-from typing import Any
+from typing import Any, NamedTuple
 
 from tdtu.client import TDTUClient
 from tdtu.exceptions import TDTUProtocolError
@@ -11,7 +12,13 @@ from tdtu.schedule.parser import (
     _deduplicate_schedule,
     parse_active_semester,
     parse_semester_options,
+    parse_week_start,
     parse_weekly_grid_table,
+)
+from tdtu.semester import (
+    find_next_semester_options,
+    is_near_semester_end,
+    resolve_target_semester,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,63 +34,61 @@ def get_current_semester_http(client: TDTUClient) -> str:
     return semester
 
 
-def fetch_schedule_http(
-    client: TDTUClient,
-    selected_semester: str | None = None,
-    max_weeks: int | None = None,
-) -> list[dict[str, Any]]:
-    """
-    Fetch schedule entries via authenticated HTTP.
-    Optionally switches semester if selected_semester is specified.
-    Weekly view is authoritative: raises TDTUProtocolError if weekly control is missing
-    or grid table is missing/malformed.
-    """
-    page = client.open_schedule_page()
-    sid = client.student_id
+def _select_and_verify_semester(page: Any, target_sem: str) -> dict[str, Any]:
+    """Select semester via ThoiKhoaBieu1$cboHocKy postback and strictly verify selection."""
+    options = parse_semester_options(page.html)
+    if not options:
+        raise TDTUProtocolError(f"Requested schedule semester {target_sem!r} but dropdown control is missing on page")
 
-    # 1. Semester selection check
-    if selected_semester:
-        options = parse_semester_options(page.html)
-        if not options:
-            raise TDTUProtocolError(f"Requested schedule semester {selected_semester!r} but dropdown control is missing on page")
+    # Numeric option values can also occur inside another option's year.
+    target_opt = next((o for o in options if o["value"] == target_sem), None)
+    if not target_opt:
+        target_opt = next((o for o in options if o["text"].casefold() == target_sem.casefold()), None)
+    if not target_opt:
+        matches = [o for o in options if target_sem.casefold() in o["text"].casefold()]
+        if len(matches) == 1:
+            target_opt = matches[0]
 
-        target_opt = None
-        for opt in options:
-            if opt["value"] == selected_semester or selected_semester.lower() in opt["text"].lower():
-                target_opt = opt
-                break
+    if not target_opt:
+        raise TDTUProtocolError(f"Requested schedule semester {target_sem!r} not found in dropdown options")
 
-        if not target_opt:
-            raise TDTUProtocolError(f"Requested schedule semester {selected_semester!r} not found in dropdown options")
-
-        if not target_opt.get("selected"):
-            logger.info("[tdtu.schedule] Switching semester to: %s (value=%s)", target_opt["text"], target_opt["value"])
-            page.postback(
-                event_target="ThoiKhoaBieu1$cboHocKy",
-                extra={"ThoiKhoaBieu1$cboHocKy": target_opt["value"]},
-            )
-
-        # Strict semester re-verification
-        options_after = parse_semester_options(page.html)
-        if not options_after:
-            raise TDTUProtocolError("Schedule semester select control missing after postback")
-        selected_opt = next((o for o in options_after if o.get("selected")), None)
-        if not selected_opt:
-            raise TDTUProtocolError("No schedule semester option is currently selected after postback")
-
-        sem_val = selected_opt["value"]
-        sem_txt = selected_opt["text"].strip()
-        matched = (
-            sem_val == selected_semester
-            or selected_semester.lower() in sem_txt.lower()
-            or sem_val == target_opt["value"]
+    if not target_opt.get("selected"):
+        logger.info("[tdtu.schedule] Switching semester to: %s (value=%s)", target_opt["text"], target_opt["value"])
+        page.postback(
+            event_target="ThoiKhoaBieu1$cboHocKy",
+            extra={"ThoiKhoaBieu1$cboHocKy": target_opt["value"]},
         )
-        if not matched:
-            raise TDTUProtocolError(
-                f"Schedule semester postback failed to select {selected_semester!r} (currently selected: {sem_txt!r}, value={sem_val!r})"
-            )
 
-    # 2. Weekly Schedule Crawl (Authoritative - no general schedule fallback)
+    options_after = parse_semester_options(page.html)
+    if not options_after:
+        raise TDTUProtocolError("Schedule semester select control missing after postback")
+    selected_opt = next((o for o in options_after if o.get("selected")), None)
+    if not selected_opt:
+        raise TDTUProtocolError("No schedule semester option is currently selected after postback")
+
+    sem_val = selected_opt["value"]
+    sem_txt = selected_opt["text"].strip()
+    if sem_val != target_opt["value"]:
+        raise TDTUProtocolError(
+            f"Schedule semester postback failed to select {target_sem!r} (currently selected: {sem_txt!r}, value={sem_val!r})"
+        )
+    return selected_opt
+
+
+class ScheduleBatch(NamedTuple):
+    """Keep the verified start even when the first week has no classes."""
+
+    rows: list[dict[str, Any]]
+    week_start: dt.date
+
+
+def _crawl_weekly_schedule(
+    page: Any,
+    sid: str,
+    max_weeks: int | None,
+    expected_week_start: dt.date | None,
+) -> ScheduleBatch:
+    """Switch to weekly view and crawl up to max_weeks consecutive weeks."""
     if "radXemTKBTheoTuan" not in page.html:
         raise TDTUProtocolError("Weekly schedule control 'radXemTKBTheoTuan' missing from schedule page")
 
@@ -93,28 +98,84 @@ def fetch_schedule_http(
         extra={"ThoiKhoaBieu1$radChonLua": "radXemTKBTheoTuan"},
     )
 
-    # Parse initial week grid
     week_entries = parse_weekly_grid_table(page.html, student_id=sid)
     if week_entries is None:
         raise TDTUProtocolError("Weekly schedule grid table missing or malformed on initial weekly view page")
+    first_week_start = parse_week_start(page.html)
+    if expected_week_start is not None and first_week_start != expected_week_start:
+        raise TDTUProtocolError(
+            f"Schedule starts at {first_week_start}, expected {expected_week_start}"
+        )
 
     entries: list[dict[str, Any]] = list(week_entries)
 
-    # Navigate future weeks
     weeks_to_fetch = max_weeks if (max_weeks and max_weeks > 1) else 1
     for week_idx in range(1, weeks_to_fetch):
         if "btnTuanSau" not in page.html:
-            break
+            raise TDTUProtocolError(f"Cannot reach schedule week +{week_idx}; next-week control is missing")
         logger.debug("[tdtu.schedule] Navigating to week +%d via btnTuanSau", week_idx)
         page.postback(
             event_target="ThoiKhoaBieu1$btnTuanSau",
             extra={"ThoiKhoaBieu1$btnTuanSau": ">>"},
         )
+        actual_week_start = parse_week_start(page.html)
+        expected_next_week = first_week_start + dt.timedelta(weeks=week_idx)
+        if actual_week_start != expected_next_week:
+            raise TDTUProtocolError(
+                f"Schedule week +{week_idx} starts at {actual_week_start}, expected {expected_next_week}"
+            )
         w_entries = parse_weekly_grid_table(page.html, student_id=sid)
         if w_entries is None:
             raise TDTUProtocolError(f"Weekly schedule grid table missing or malformed on week +{week_idx} postback page")
         entries.extend(w_entries)
 
-    deduped = _deduplicate_schedule(entries)
-    logger.info("[tdtu.schedule] Fetched %d weekly schedule entries via HTTP", len(deduped))
-    return deduped
+    return ScheduleBatch(_deduplicate_schedule(entries), first_week_start)
+
+
+def fetch_schedule_http(
+    client: TDTUClient,
+    selected_semester: str | None = None,
+    max_weeks: int | None = None,
+    expected_week_start: dt.date | None = None,
+) -> list[dict[str, Any]]:
+    """Compatibility API for callers that only need the timetable rows."""
+    return fetch_schedule_batch_http(client, selected_semester, max_weeks, expected_week_start).rows
+
+
+def fetch_schedule_batch_http(
+    client: TDTUClient,
+    selected_semester: str | None = None,
+    max_weeks: int | None = None,
+    expected_week_start: dt.date | None = None,
+) -> ScheduleBatch:
+    """
+    Fetch schedule entries via authenticated HTTP.
+    Optionally switches semester if selected_semester or TARGET_SEMESTER is specified.
+    Near semester end, automatically tries next semester(s) if the current one is empty.
+    Weekly view is authoritative: raises TDTUProtocolError if weekly control is missing
+    or grid table is missing/malformed.
+    """
+    page = client.open_schedule_page()
+    sid = client.student_id
+    target_sem = resolve_target_semester(selected_semester)
+
+    if target_sem:
+        _select_and_verify_semester(page, target_sem)
+        expected_week_start = None
+
+    initial_options = parse_semester_options(page.html)
+    batch = _crawl_weekly_schedule(page, sid, max_weeks, expected_week_start)
+
+    if not target_sem and not batch.rows and is_near_semester_end():
+        options = parse_semester_options(page.html) or initial_options
+        current_opt = next((o for o in options if o.get("selected")), None)
+        for candidate in find_next_semester_options(options, current_opt):
+            _select_and_verify_semester(page, candidate["value"])
+            following = _crawl_weekly_schedule(page, sid, max_weeks, expected_week_start=None)
+            if following.rows:
+                logger.info("[tdtu.schedule] Auto-switched to %s", candidate["text"])
+                batch = following
+                break
+
+    logger.info("[tdtu.schedule] Fetched %d weekly schedule entries via HTTP", len(batch.rows))
+    return batch
