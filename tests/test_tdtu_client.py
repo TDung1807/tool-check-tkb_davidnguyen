@@ -110,6 +110,37 @@ class TestTDTUClient(unittest.TestCase):
             client.login()
         self.assertIn("Untrusted redirect domain", str(ctx.exception))
 
+    def test_sso_timeout_retries_only_the_redirect(self):
+        import requests
+        from tdtu.client import safe_request
+
+        link = "https://sso.tdt.edu.vn/authenticate.aspx?Token=private"
+        redirect = MagicMock(status_code=302, headers={"Location": link})
+        done = MagicMock(status_code=200)
+        session = MagicMock()
+        session.request.side_effect = [redirect, requests.ConnectTimeout("private"), done]
+        with self.assertLogs("tdtu.client", level="WARNING") as logs:
+            result = safe_request(session, "POST", "https://old-stdportal.tdtu.edu.vn/Login/")
+        self.assertIs(result, done)
+        self.assertEqual([call.kwargs["method"] for call in session.request.call_args_list], ["POST", "GET", "GET"])
+        self.assertNotIn("private", str(logs.output))
+
+    def test_sso_retry_is_bounded_and_skips_posts_and_tls_errors(self):
+        import requests
+        from tdtu.client import safe_request
+
+        for method, exc, attempts in [
+            ("POST", requests.ConnectTimeout(), 1),
+            ("GET", requests.exceptions.SSLError(), 1),
+            ("GET", requests.ReadTimeout(), 2),
+        ]:
+            with self.subTest(method=method, error=type(exc)):
+                session = MagicMock()
+                session.request.side_effect = exc
+                with self.assertRaises(type(exc)):
+                    safe_request(session, method, "https://sso.tdtu.edu.vn/Authenticate.aspx")
+                self.assertEqual(session.request.call_count, attempts)
+
     def test_safe_request_http_downgrade_rejected(self) -> None:
         from tdtu.client import safe_request
         mock_sess = MagicMock()

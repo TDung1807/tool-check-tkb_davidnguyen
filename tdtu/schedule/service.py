@@ -6,6 +6,8 @@ import datetime as dt
 import logging
 from typing import Any, NamedTuple
 
+from bs4 import BeautifulSoup
+
 from tdtu.client import TDTUClient
 from tdtu.exceptions import TDTUProtocolError
 from tdtu.schedule.parser import (
@@ -89,15 +91,20 @@ def _crawl_weekly_schedule(
     expected_week_start: dt.date | None,
 ) -> ScheduleBatch:
     """Switch to weekly view and crawl up to max_weeks consecutive weeks."""
-    if "radXemTKBTheoTuan" not in page.html:
-        raise TDTUProtocolError("Weekly schedule control 'radXemTKBTheoTuan' missing from schedule page")
-
-    logger.info("[tdtu.schedule] Switching to weekly view...")
-    page.postback(
-        event_target="ThoiKhoaBieu1$radXemTKBTheoTuan",
-        extra={"ThoiKhoaBieu1$radChonLua": "radXemTKBTheoTuan"},
-    )
-
+    selected = next((o for o in parse_semester_options(page.html) if o["selected"]), None)
+    fields = {"ThoiKhoaBieu1$radChonLua": "radXemTKBTheoTuan"}
+    if selected:
+        fields["ThoiKhoaBieu1$cboHocKy"] = selected["value"]
+    # A semester change can return a populated weekly grid directly. Posting
+    # the same radio button again clears that grid on the TDTU portal.
+    grid = BeautifulSoup(page.html, "html.parser").select_one("table[id*=tbTKBTheoTuan] tr")
+    if grid is None:
+        if "radXemTKBTheoTuan" not in page.html:
+            raise TDTUProtocolError("Weekly schedule control 'radXemTKBTheoTuan' missing from schedule page")
+        page.postback(
+            event_target="ThoiKhoaBieu1$radXemTKBTheoTuan",
+            extra=fields,
+        )
     week_entries = parse_weekly_grid_table(page.html, student_id=sid)
     if week_entries is None:
         raise TDTUProtocolError("Weekly schedule grid table missing or malformed on initial weekly view page")
@@ -116,7 +123,7 @@ def _crawl_weekly_schedule(
         logger.debug("[tdtu.schedule] Navigating to week +%d via btnTuanSau", week_idx)
         page.postback(
             event_target="ThoiKhoaBieu1$btnTuanSau",
-            extra={"ThoiKhoaBieu1$btnTuanSau": ">>"},
+            extra={**fields, "ThoiKhoaBieu1$btnTuanSau": ">>"},
         )
         actual_week_start = parse_week_start(page.html)
         expected_next_week = first_week_start + dt.timedelta(weeks=week_idx)
@@ -129,7 +136,12 @@ def _crawl_weekly_schedule(
             raise TDTUProtocolError(f"Weekly schedule grid table missing or malformed on week +{week_idx} postback page")
         entries.extend(w_entries)
 
-    return ScheduleBatch(_deduplicate_schedule(entries), first_week_start)
+    rows = _deduplicate_schedule(entries)
+    logger.info(
+        "[tdtu.schedule] Checked %d week(s) from %s: %d sessions (%d in first week)",
+        weeks_to_fetch, first_week_start, len(rows), len(week_entries),
+    )
+    return ScheduleBatch(rows, first_week_start)
 
 
 def fetch_schedule_http(
@@ -166,10 +178,13 @@ def fetch_schedule_batch_http(
     initial_options = parse_semester_options(page.html)
     batch = _crawl_weekly_schedule(page, sid, max_weeks, expected_week_start)
 
-    if not target_sem and not batch.rows and is_near_semester_end():
+    if not target_sem and not batch.rows:
         options = parse_semester_options(page.html) or initial_options
         current_opt = next((o for o in options if o.get("selected")), None)
+        if not is_near_semester_end(current_semester=current_opt["text"] if current_opt else ""):
+            return batch
         for candidate in find_next_semester_options(options, current_opt):
+            page = client.open_schedule_page()
             _select_and_verify_semester(page, candidate["value"])
             following = _crawl_weekly_schedule(page, sid, max_weeks, expected_week_start=None)
             if following.rows:

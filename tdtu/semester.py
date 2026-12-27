@@ -17,10 +17,15 @@ def resolve_target_semester(selected_semester: str | None = None) -> str | None:
     return (selected_semester or "").strip() or (os.environ.get("TARGET_SEMESTER") or "").strip() or None
 
 
-def is_near_semester_end(today: dt.date | None = None) -> bool:
-    """Return True during typical TDTU semester transition months (May, July, December)."""
+def is_near_semester_end(today: dt.date | None = None, *, current_semester: str = "") -> bool:
+    """Allow for a portal default that still points at last term after the month rolls over."""
     ref_date = today if today is not None else time_utils.local_today()
-    return ref_date.month in (5, 7, 12)
+    if ref_date.month in (5, 7, 12):
+        return True
+    previous = {1: "hk1", 6: "hk2", 8: "he"}.get(ref_date.month)
+    return previous is not None and _parse_semester_label(current_semester) == (
+        previous, ref_date.year - 1, ref_date.year,
+    )
 
 
 def _normalize_semester_text(text: str) -> str:

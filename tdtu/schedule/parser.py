@@ -323,7 +323,10 @@ def parse_weekly_grid_table(html: str, student_id: str = "") -> list[dict[str, A
         if not (weekly_radio and weekly_radio.has_attr("checked")):
             return None
 
-    table = soup.find("table", id=re.compile(r".*tbTKBTheoTuan.*|.*Table1.*|.*Grid.*", re.IGNORECASE))
+    # The summary and weekly controls can coexist after a semester postback.
+    table = soup.find("table", id=re.compile(r"tbTKBTheoTuan", re.IGNORECASE))
+    if table is None:
+        table = soup.find("table", id=re.compile(r"Table1|Grid", re.IGNORECASE))
     if not table:
         return None
 

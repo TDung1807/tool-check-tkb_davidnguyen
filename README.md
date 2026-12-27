@@ -29,7 +29,7 @@ Google Calendar là nơi lưu trữ lịch. Telegram là giao diện thao tác.
 
 Khi chọn **Lịch tuần này** hoặc dùng `/schedule` không kèm ngày, bot lấy lịch trực tiếp từ cổng TDTU. Bạn có thể xem lịch trước khi kết nối Google Calendar. Nếu đã kết nối, bạn có thể đồng bộ riêng tuần có lớp đang hiển thị. Lệnh kèm ngày như `/schedule mai` đọc lịch từ Google Calendar của bạn.
 
-Vào tháng 5, 7 và 12, nếu các tuần được kiểm tra đều trống, bot thử học kỳ chính khóa tiếp theo và bỏ qua kỳ dự thính. Khi cổng trả về tuần sắp tới, bot ghi rõ ngày của tuần đó. Đặt `TARGET_SEMESTER` để cố định học kỳ và tắt chuyển kỳ tự động.
+Vào tháng 5, 7 và 12, nếu các tuần được kiểm tra đều trống, bot thử học kỳ chính khóa tiếp theo và bỏ qua kỳ dự thính. Nếu cổng vẫn chọn kỳ cũ vào tháng 1, 6 hoặc 8, bot tiếp tục kiểm tra kỳ tiếp theo khi lịch trống. Khi cổng trả về tuần sắp tới, bot ghi rõ ngày của tuần đó. Đặt `TARGET_SEMESTER` để cố định học kỳ và tắt chuyển kỳ tự động.
 
 Lượt đồng bộ buổi sáng mặc định kiểm tra tuần này và hai tuần tiếp theo. Có thể đặt `CRAWLER_WEEKS_AHEAD` từ 0 đến 12 và `TARGET_SEMESTER` trong GitHub Actions Variables. Webhook trên Render đọc `TARGET_SEMESTER` từ môi trường của dịch vụ.
 

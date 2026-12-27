@@ -86,14 +86,29 @@ def safe_request(
         if (parsed.hostname or "") not in ALLOWED_HOSTS:
             raise TDTUAuthenticationError(f"Untrusted host in request/redirect: {parsed.hostname}")
 
-        resp = session.request(
-            method=current_method,
-            url=current_url,
-            data=current_data,
-            headers=headers,
-            allow_redirects=False,
-            timeout=timeout,
-        )
+        # SSO and timetable navigation can time out after SignIn succeeded.
+        # Retry only the failing GET in the same session, never the login POST.
+        retry_get = current_method == "GET" and parsed.hostname in {
+            "sso.tdt.edu.vn", "sso.tdtu.edu.vn", "lichhoc-lichthi.tdtu.edu.vn",
+        }
+        attempts = 2 if retry_get else 1
+        for attempt in range(attempts):
+            try:
+                resp = session.request(
+                    method=current_method,
+                    url=current_url,
+                    data=current_data,
+                    headers=headers,
+                    allow_redirects=False,
+                    timeout=timeout,
+                )
+                break
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                if attempt + 1 == attempts:
+                    raise
+                logger.warning("Retrying portal GET for %s after %s", parsed.hostname, type(exc).__name__)
 
         if resp.status_code in (301, 302, 303, 307, 308):
             location = resp.headers.get("Location")

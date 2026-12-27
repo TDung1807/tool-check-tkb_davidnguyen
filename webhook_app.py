@@ -24,7 +24,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import requests
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Response
 
 from calendar_sync import (
     SYNC_SOURCE_DEADLINE,
@@ -234,7 +234,7 @@ def _crawl_week_schedule(user: db.User) -> tuple[list[dict], dt.date, dt.date]:
     password = crypto.decrypt(user.encrypted_pass)
     current_start = _week_start(local_today())
     snapshot = fetch_portal_snapshot(
-        user.mssv, password, weeks_ahead=1, expected_week_start=current_start,
+        user.mssv, password, weeks_ahead=1, expected_week_start=current_start, schedule_only=True,
     )
     if not snapshot.schedule.success or snapshot.schedule.data is None:
         raise RuntimeError(snapshot.schedule.error or "Không lấy được lịch học từ cổng TDTU.")
@@ -248,8 +248,18 @@ def _crawl_week_schedule(user: db.User) -> tuple[list[dict], dt.date, dt.date]:
     return rows, week_start, week_start + dt.timedelta(days=6)
 
 
-def _send_week_schedule_preview(token: str, chat_id: str, user: db.User) -> None:
+def _request_week_schedule(
+    token: str, chat_id: str, user: db.User, tasks: BackgroundTasks | None,
+) -> None:
+    """Acknowledge the webhook before waiting for the school's SSO redirects."""
     _SCHEDULE_PREVIEWS.pop(chat_id, None)
+    if tasks is not None:
+        tasks.add_task(_send_week_schedule_preview, token, chat_id, user)
+    else:
+        _send_week_schedule_preview(token, chat_id, user)
+
+
+def _send_week_schedule_preview(token: str, chat_id: str, user: db.User) -> None:
     try:
         rows, week_start, week_end = _crawl_week_schedule(user)
     except Exception:
@@ -826,6 +836,7 @@ def _parse_smart_paste_callback(data: str, chat_id: str) -> tuple[str, str | Non
 def telegram_webhook(
     payload: dict,
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
+    background_tasks: BackgroundTasks = None,
 ) -> dict[str, bool]:
     token, _, webhook_secret = _load_env()
     if not webhook_secret or not x_telegram_bot_api_secret_token or not hmac.compare_digest(
@@ -860,7 +871,7 @@ def telegram_webhook(
                 if not user:
                     return {"ok": True}
                 if data == MENU_SCHEDULE_CALLBACK:
-                    _send_week_schedule_preview(token, chat_id, user)
+                    _request_week_schedule(token, chat_id, user, background_tasks)
                     return {"ok": True}
 
                 cal_kwargs = _get_cal_kwargs(user)
@@ -1332,7 +1343,7 @@ def telegram_webhook(
         if not user:
             return {"ok": True}
         if is_week_preview:
-            _send_week_schedule_preview(token, chat_id, user)
+            _request_week_schedule(token, chat_id, user, background_tasks)
             return {"ok": True}
         cal_kwargs = _get_cal_kwargs(user)
 

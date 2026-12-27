@@ -318,7 +318,12 @@ class TestServicesOrchestration(unittest.TestCase):
 
         def postback(**kwargs):
             if kwargs["event_target"] == "ThoiKhoaBieu1$cboHocKy":
+                read_exams.assert_called_once()
                 self.assertEqual(kwargs["extra"]["ThoiKhoaBieu1$cboHocKy"], "137")
+            else:
+                selected = "136" if len(responses) > 3 else "137"
+                self.assertEqual(kwargs["extra"]["ThoiKhoaBieu1$cboHocKy"], selected)
+                self.assertEqual(kwargs["extra"]["ThoiKhoaBieu1$radChonLua"], "radXemTKBTheoTuan")
             page.html = responses.pop(0)
 
         page.postback.side_effect = postback
@@ -326,7 +331,7 @@ class TestServicesOrchestration(unittest.TestCase):
             patch.dict("os.environ", {"TARGET_SEMESTER": ""}),
             patch("time_utils.local_today", return_value=dt.date(2026, 12, 27)),
             patch("tdtu.snapshot.TDTUClient") as session,
-            patch("tdtu.snapshot.fetch_exam_schedule_http", return_value=[{"subject_name": "Exam"}]),
+            patch("tdtu.snapshot.fetch_exam_schedule_http", return_value=[{"subject_name": "Exam"}]) as read_exams,
         ):
             session.return_value.__enter__.return_value = client
             snapshot = fetch_portal_snapshot("student", "password", weeks_ahead=2, expected_week_start=start)
@@ -360,6 +365,33 @@ class TestServicesOrchestration(unittest.TestCase):
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["subject_name"], "Lập trình Web")
+
+    def test_semester_change_can_return_the_week_grid_directly(self):
+        old = [("136", "HK1/2026-2027", True), ("137", "HK2/2026-2027", False)]
+        new = [("136", "HK1/2026-2027", False), ("137", "HK2/2026-2027", True)]
+        monday = dt.date(2026, 12, 21)
+        client, page = self._make_mock_client(self._build_weekly_html(old, monday))
+        grid = self._build_weekly_html(new, monday, "CSDL").replace(
+            "ThoiKhoaBieu1_Table1", "ThoiKhoaBieu1_tbTKBTheoTuan"
+        )
+        targets = []
+
+        def postback(event_target, extra):
+            targets.append(event_target)
+            if event_target == "ThoiKhoaBieu1$cboHocKy":
+                page.html = grid
+            elif page.html == grid:
+                # Re-selecting the weekly view leaves an empty shell on the portal.
+                page.html = '<table id="ThoiKhoaBieu1_tbTKBTheoTuan"></table>'
+
+        page.postback.side_effect = postback
+        with (
+            patch.dict("os.environ", {"TARGET_SEMESTER": ""}),
+            patch("time_utils.local_today", return_value=dt.date(2026, 12, 27)),
+        ):
+            rows = fetch_schedule_http(client, expected_week_start=monday)
+        self.assertEqual(targets, ["ThoiKhoaBieu1$radXemTKBTheoTuan", "ThoiKhoaBieu1$cboHocKy"])
+        self.assertEqual([row["subject_name"] for row in rows], ["CSDL"])
 
     def test_auto_switch_month_5_hk2_empty_he_empty_switches_to_hk1_next_year(self) -> None:
         opts_hk2 = [("137", "HK2/2026-2027", True), ("138", "HK Hè/2026-2027", False), ("139", "HK1/2027-2028", False)]
@@ -460,6 +492,9 @@ class TestServicesOrchestration(unittest.TestCase):
         self.assertTrue(is_near_semester_end(dt.date(2026, 7, 15)))
         self.assertTrue(is_near_semester_end(dt.date(2026, 12, 31)))
         self.assertFalse(is_near_semester_end(dt.date(2026, 9, 1)))
+        self.assertTrue(is_near_semester_end(dt.date(2027, 1, 1), current_semester="HK1/2026-2027"))
+        self.assertFalse(is_near_semester_end(dt.date(2027, 1, 1), current_semester="HK2/2026-2027"))
+        self.assertFalse(is_near_semester_end(dt.date(2027, 1, 1), current_semester="HK1/2025-2026"))
 
         options = [
             {"value": "136", "text": "HK1/2026-2027"},

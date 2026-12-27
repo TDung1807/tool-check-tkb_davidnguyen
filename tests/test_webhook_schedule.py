@@ -67,13 +67,25 @@ class WebhookScheduleTests(unittest.TestCase):
     def test_week_preview_reads_portal_without_opening_calendar(self):
         self.request("/schedule")
         self.fetch.assert_called_once_with(
-            "student", "password", weeks_ahead=1, expected_week_start=dt.date(2026, 12, 21),
+            "student", "password", weeks_ahead=1, expected_week_start=dt.date(2026, 12, 21), schedule_only=True,
         )
         self.calendar.assert_not_called()
         text = self.keyboard.call_args.args[2]
         self.assertIn("21/12/2026–27/12/2026", text)
         self.assertIn("CSDL", text)
         self.assertIn("06:50–09:20", text)
+
+    def test_webhook_acknowledges_before_slow_portal_request(self):
+        import asyncio
+        from fastapi import BackgroundTasks
+
+        tasks = BackgroundTasks()
+        update = {"message": {"chat": {"id": 123, "type": "private"}, "text": "/schedule"}}
+        self.assertEqual(app.telegram_webhook(update, "secret", tasks), {"ok": True})
+        self.fetch.assert_not_called()
+        asyncio.run(tasks())
+        self.fetch.assert_called_once()
+        self.assertIn("CSDL", self.keyboard.call_args.args[2])
 
     def test_menu_without_google_link_is_read_only(self):
         self.user.google_refresh_token = None

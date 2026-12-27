@@ -147,6 +147,20 @@ class TestScheduleParser(unittest.TestCase):
         self.assertIsNotNone(entries)
         self.assertEqual(entries, [])
 
+    def test_weekly_view_uses_week_grid_when_summary_table_is_also_present(self):
+        from tdtu.schedule.parser import parse_weekly_grid_table
+
+        html = (FIXTURES_DIR / "schedule_weekly_current.html").read_text()
+        html = html.replace(
+            '<table id="ThoiKhoaBieu1_Table1"',
+            '<table id="ThoiKhoaBieu1_Table1"><tr><td>Summary</td></tr></table>'
+            '<table id="ThoiKhoaBieu1_tbTKBTheoTuan"',
+        )
+        rows = parse_weekly_grid_table(html)
+        self.assertIsNotNone(rows)
+        self.assertEqual(rows[0]["session_date"], "2026-08-31")
+        self.assertEqual(rows[0]["start_time"], "06:50")
+
     def test_parse_weekly_grid_table_missing_dates_raises_protocol_error(self) -> None:
         from tdtu.exceptions import TDTUProtocolError
         from tdtu.schedule.parser import parse_weekly_grid_table

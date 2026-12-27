@@ -10,6 +10,25 @@ from tdtu.schedule.service import ScheduleBatch
 
 class TestCrawlerCompatibility(unittest.TestCase):
 
+    def test_schedule_preview_uses_one_login_without_exam_or_semester_requests(self):
+        monday = dt.date(2026, 8, 31)
+        with (
+            patch("tdtu.snapshot.TDTUClient") as client,
+            patch("tdtu.snapshot.get_current_semester_http") as semester,
+            patch("tdtu.snapshot.fetch_exam_schedule_http") as exams,
+            patch("tdtu.snapshot.fetch_schedule_batch_http", return_value=ScheduleBatch([], monday)) as schedule,
+        ):
+            snapshot = fetch_portal_snapshot(
+                "student", "password", weeks_ahead=1, expected_week_start=monday, schedule_only=True,
+            )
+        client.assert_called_once()
+        semester.assert_not_called()
+        exams.assert_not_called()
+        schedule.assert_called_once()
+        self.assertTrue(snapshot.schedule.success)
+        self.assertEqual(snapshot.schedule_window[0].date(), monday)
+        self.assertEqual(snapshot.schedule_window[1].date(), monday + dt.timedelta(weeks=1))
+
     @patch("tdtu.snapshot.TDTUClient")
     @patch("tdtu.snapshot.get_current_semester_http")
     @patch("tdtu.snapshot.fetch_schedule_batch_http")

@@ -57,10 +57,13 @@ def fetch_portal_snapshot(
     weeks_ahead: int | None = None,
     selected_semester: str | None = None,
     expected_week_start: dt.date | None = None,
+    *,
+    schedule_only: bool = False,
 ) -> PortalSnapshot:
     """
     Perform a complete hourly portal sync using ONE login session.
     Isolated per-operation error handling so failure in exams does NOT discard schedule.
+    The Telegram preview only needs the timetable and skips the other page requests.
     """
     logger.info("[tdtu.snapshot] Starting single-login portal snapshot")
     snapshot = PortalSnapshot()
@@ -68,16 +71,30 @@ def fetch_portal_snapshot(
 
     try:
         with TDTUClient(student_id=student_id, password=password) as client:
-            # 1. Semester operation
-            try:
-                sem = get_current_semester_http(client)
-                snapshot.semester = FetchResult(success=True, data=sem, source="http")
-            except Exception as exc:
-                err_msg = sanitize_url(exc)
-                logger.warning("[tdtu.snapshot] Semester HTTP fetch failed: %s", err_msg)
-                snapshot.semester = FetchResult(success=False, data=None, error=err_msg, source="http")
+            if not schedule_only:
+                # 1. Semester operation
+                try:
+                    sem = get_current_semester_http(client)
+                    snapshot.semester = FetchResult(success=True, data=sem, source="http")
+                except Exception as exc:
+                    err_msg = sanitize_url(exc)
+                    logger.warning("[tdtu.snapshot] Semester HTTP fetch failed: %s", err_msg)
+                    snapshot.semester = FetchResult(success=False, data=None, error=err_msg, source="http")
 
-            # 2. Schedule operation
+                # Choosing a future timetable can change the exam semester in this session.
+                # Read the default exam tabs before changing the timetable filter.
+                try:
+                    exams = fetch_exam_schedule_http(
+                        client,
+                        selected_semester=target_sem,
+                    )
+                    snapshot.exams = FetchResult(success=True, data=exams, source="http")
+                except Exception as exc:
+                    err_msg = sanitize_url(exc)
+                    logger.warning("[tdtu.snapshot] Exam HTTP fetch failed: %s", err_msg)
+                    snapshot.exams = FetchResult(success=False, data=None, error=err_msg, source="http")
+
+            # Schedule operation
             try:
                 batch = fetch_schedule_batch_http(
                     client,
@@ -92,18 +109,6 @@ def fetch_portal_snapshot(
                 err_msg = sanitize_url(exc)
                 logger.warning("[tdtu.snapshot] Schedule HTTP fetch failed: %s", err_msg)
                 snapshot.schedule = FetchResult(success=False, data=None, error=err_msg, source="http")
-
-            # 3. Exam operation
-            try:
-                exams = fetch_exam_schedule_http(
-                    client,
-                    selected_semester=target_sem,
-                )
-                snapshot.exams = FetchResult(success=True, data=exams, source="http")
-            except Exception as exc:
-                err_msg = sanitize_url(exc)
-                logger.warning("[tdtu.snapshot] Exam HTTP fetch failed: %s", err_msg)
-                snapshot.exams = FetchResult(success=False, data=None, error=err_msg, source="http")
 
     except TDTUError as exc:
         err_msg = sanitize_url(exc)
