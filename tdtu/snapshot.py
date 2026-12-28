@@ -6,6 +6,7 @@ Ensures one authentication session per hourly sync with per-operation FetchResul
 import datetime as dt
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -70,7 +71,10 @@ def fetch_portal_snapshot(
     target_sem = resolve_target_semester(selected_semester)
 
     try:
+        auth_started = time.perf_counter()
         with TDTUClient(student_id=student_id, password=password) as client:
+            if schedule_only:
+                logger.info("[tdtu.snapshot.timing] authentication_ms=%.1f", (time.perf_counter() - auth_started) * 1000)
             if not schedule_only:
                 # 1. Semester operation
                 try:
@@ -96,6 +100,7 @@ def fetch_portal_snapshot(
 
             # Schedule operation
             try:
+                schedule_started = time.perf_counter()
                 batch = fetch_schedule_batch_http(
                     client,
                     selected_semester=target_sem,
@@ -105,6 +110,8 @@ def fetch_portal_snapshot(
                 start = dt.datetime.combine(batch.week_start, dt.time.min, tzinfo=time_utils.local_now().tzinfo)
                 snapshot.schedule_window = (start, start + dt.timedelta(weeks=max(1, weeks_ahead or 1)))
                 snapshot.schedule = FetchResult(success=True, data=batch.rows, source="http")
+                if schedule_only:
+                    logger.info("[tdtu.snapshot.timing] schedule_ms=%.1f", (time.perf_counter() - schedule_started) * 1000)
             except Exception as exc:
                 err_msg = sanitize_url(exc)
                 logger.warning("[tdtu.snapshot] Schedule HTTP fetch failed: %s", err_msg)

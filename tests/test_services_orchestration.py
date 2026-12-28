@@ -81,6 +81,34 @@ class TestServicesOrchestration(unittest.TestCase):
         with self.assertRaises(TDTUProtocolError):
             fetch_schedule_http(client, max_weeks=1, expected_week_start=dt.date(2026, 9, 7))
 
+    def test_checked_weekly_view_reuses_valid_table(self) -> None:
+        html = (Path(__file__).parent / "fixtures/tdtu/schedule_weekly_current.html").read_text()
+        client, page = self._make_mock_client(html)
+
+        rows = fetch_schedule_http(client, max_weeks=1, expected_week_start=dt.date(2026, 8, 31))
+
+        self.assertEqual(rows[0]["subject_name"], "Công nghệ phần mềm")
+        page.postback.assert_not_called()
+
+    def test_checked_empty_weekly_view_reuses_table(self) -> None:
+        html = (Path(__file__).parent / "fixtures/tdtu/schedule_weekly_empty.html").read_text()
+        client, page = self._make_mock_client(html)
+
+        rows = fetch_schedule_http(client, max_weeks=1, expected_week_start=dt.date(2026, 9, 14))
+
+        self.assertEqual(rows, [])
+        page.postback.assert_not_called()
+
+    def test_unchecked_weekly_view_requests_weekly_page(self) -> None:
+        html = (Path(__file__).parent / "fixtures/tdtu/schedule_weekly_current.html").read_text()
+        client, page = self._make_mock_client(html.replace(' checked="checked"', ''))
+        page.postback.side_effect = lambda **kwargs: setattr(page, "html", html)
+
+        rows = fetch_schedule_http(client, max_weeks=1, expected_week_start=dt.date(2026, 8, 31))
+
+        self.assertEqual(rows[0]["subject_name"], "Công nghệ phần mềm")
+        page.postback.assert_called_once()
+
     def test_schedule_repeated_week_fails_closed(self) -> None:
         html = (Path(__file__).parent / "fixtures/tdtu/schedule_weekly_current.html").read_text()
         client, page = self._make_mock_client(html)

@@ -19,6 +19,7 @@ import datetime as dt
 import logging
 import os
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
@@ -249,41 +250,63 @@ def _crawl_week_schedule(user: db.User) -> tuple[list[dict], dt.date, dt.date]:
 
 
 def _request_week_schedule(
-    token: str, chat_id: str, user: db.User, tasks: BackgroundTasks | None,
+    token: str, chat_id: str, user: db.User, tasks: BackgroundTasks | None, received_at: float | None = None,
 ) -> None:
     """Acknowledge the webhook before waiting for the school's SSO redirects."""
     _SCHEDULE_PREVIEWS.pop(chat_id, None)
+    queued_at = time.perf_counter()
+    if received_at is not None:
+        logger.info("[schedule.preview.timing] preparation_ms=%.1f", (queued_at - received_at) * 1000)
     if tasks is not None:
-        tasks.add_task(_send_week_schedule_preview, token, chat_id, user)
+        tasks.add_task(_send_week_schedule_preview, token, chat_id, user, received_at, queued_at)
     else:
-        _send_week_schedule_preview(token, chat_id, user)
+        _send_week_schedule_preview(token, chat_id, user, received_at, queued_at)
 
 
-def _send_week_schedule_preview(token: str, chat_id: str, user: db.User) -> None:
+def _send_week_schedule_preview(
+    token: str, chat_id: str, user: db.User, received_at: float | None = None, queued_at: float | None = None,
+) -> None:
+    started = time.perf_counter()
+    if queued_at is not None:
+        logger.info("[schedule.preview.timing] queue_ms=%.1f", (started - queued_at) * 1000)
     try:
         rows, week_start, week_end = _crawl_week_schedule(user)
     except Exception:
         logger.exception("Could not crawl weekly schedule for user %s", user.telegram_id)
+        logger.info("[schedule.preview.timing] result=fetch_error elapsed_ms=%.1f", (time.perf_counter() - started) * 1000)
         _send_text(token, chat_id, "⚠️ Không lấy được lịch học từ cổng TDTU. Bạn thử lại sau nhé.")
         return
     text = _build_week_schedule_text(rows, week_start, week_end)
     if week_start > local_today():
         text = "Cổng TDTU trả về lịch của một tuần sắp tới.\n\n" + text
-    if not rows or not user.has_google:
-        _send_text(token, chat_id, text)
-        return
-    preview_token = uuid.uuid4().hex
-    _SCHEDULE_PREVIEWS[chat_id] = {
-        "token": preview_token,
-        "rows": rows,
-        "week_start": week_start,
-        "week_end": week_end,
-        "user_id": user.telegram_id,
-        "mssv": user.mssv,
-        "calendar_id": user.google_calendar_id,
-    }
-    text += "\n\nBạn có muốn đồng bộ tuần trên vào Google Calendar không?"
-    _send_text_with_keyboard(token, chat_id, text, _schedule_preview_keyboard(preview_token))
+    keyboard = None
+    if rows and user.has_google:
+        preview_token = uuid.uuid4().hex
+        _SCHEDULE_PREVIEWS[chat_id] = {
+            "token": preview_token,
+            "rows": rows,
+            "week_start": week_start,
+            "week_end": week_end,
+            "user_id": user.telegram_id,
+            "mssv": user.mssv,
+            "calendar_id": user.google_calendar_id,
+        }
+        text += "\n\nBạn có muốn đồng bộ tuần trên vào Google Calendar không?"
+        keyboard = _schedule_preview_keyboard(preview_token)
+    send_started = time.perf_counter()
+    try:
+        if keyboard is None:
+            _send_text(token, chat_id, text)
+        else:
+            _send_text_with_keyboard(token, chat_id, text, keyboard)
+    except Exception:
+        logger.info("[schedule.preview.timing] result=send_error elapsed_ms=%.1f", (time.perf_counter() - started) * 1000)
+        raise
+    logger.info(
+        "[schedule.preview.timing] result=success send_ms=%.1f total_ms=%.1f",
+        (time.perf_counter() - send_started) * 1000,
+        (time.perf_counter() - (received_at if received_at is not None else started)) * 1000,
+    )
 
 
 def _build_start_message(user: db.User | None) -> str:
@@ -838,6 +861,7 @@ def telegram_webhook(
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
     background_tasks: BackgroundTasks = None,
 ) -> dict[str, bool]:
+    received_at = time.perf_counter()
     token, _, webhook_secret = _load_env()
     if not webhook_secret or not x_telegram_bot_api_secret_token or not hmac.compare_digest(
         x_telegram_bot_api_secret_token, webhook_secret
@@ -862,16 +886,22 @@ def telegram_webhook(
                 MENU_ADD_CALLBACK,
                 MENU_SETTINGS_CALLBACK,
             }:
+                callback_started = time.perf_counter()
                 _answer_callback(token, callback_query)
+                if data == MENU_SCHEDULE_CALLBACK:
+                    logger.info("[schedule.preview.timing] callback_ms=%.1f", (time.perf_counter() - callback_started) * 1000)
                 if data == MENU_SETTINGS_CALLBACK:
                     _send_text_with_keyboard(token, chat_id, "⚙️ Cài đặt", _build_settings_keyboard())
                     return {"ok": True}
                     
+                lookup_started = time.perf_counter()
                 user = _require_user(token, chat_id, portal_only=data == MENU_SCHEDULE_CALLBACK)
+                if data == MENU_SCHEDULE_CALLBACK:
+                    logger.info("[schedule.preview.timing] user_lookup_ms=%.1f", (time.perf_counter() - lookup_started) * 1000)
                 if not user:
                     return {"ok": True}
                 if data == MENU_SCHEDULE_CALLBACK:
-                    _request_week_schedule(token, chat_id, user, background_tasks)
+                    _request_week_schedule(token, chat_id, user, background_tasks, received_at)
                     return {"ok": True}
 
                 cal_kwargs = _get_cal_kwargs(user)
@@ -1343,7 +1373,7 @@ def telegram_webhook(
         if not user:
             return {"ok": True}
         if is_week_preview:
-            _request_week_schedule(token, chat_id, user, background_tasks)
+            _request_week_schedule(token, chat_id, user, background_tasks, received_at)
             return {"ok": True}
         cal_kwargs = _get_cal_kwargs(user)
 
